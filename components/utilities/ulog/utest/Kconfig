@@ -1,0 +1,8 @@
+menu "Ulog Test"
+    config RT_UTEST_ULOG_ISR_LOG
+        bool "ISR Log Test"
+        depends on ULOG_USING_ISR_LOG
+        depends on !ULOG_USING_SYSLOG
+        depends on !ULOG_USING_ASYNC_OUTPUT || ULOG_ASYNC_OUTPUT_BY_THREAD
+        default n
+endmenu

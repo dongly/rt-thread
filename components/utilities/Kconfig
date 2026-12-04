@@ -89,7 +89,10 @@ menuconfig RT_USING_ULOG
             bool "Enable ISR log."
             default n
             help
-                The log output API can using in ISR (Interrupt Service Routines) also.
+                Allow logging in interrupt context. Keep ISR logs short.
+                When asynchronous output is active, normal ISR logs are buffered
+                for all backends. Otherwise, they go only to the console backend.
+                Recursive logs may fall back directly to the console.
 
         config ULOG_ASSERT_ENABLE
             bool "Enable assert check."

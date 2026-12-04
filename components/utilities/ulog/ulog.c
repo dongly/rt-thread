@@ -141,6 +141,75 @@ static const char * const color_output_info[] = {
 static struct rt_ulog ulog = { 0 };
 static RT_DEFINE_SPINLOCK(_spinlock);
 
+#if defined(ULOG_OUTPUT_TIME) && defined(ULOG_TIME_USING_TIMESTAMP)
+static RT_DEFINE_SPINLOCK(ulog_time_lock);
+/* One-time subsecond probe, thread context only; ISR reads the result. */
+static rt_bool_t check_usec_support = RT_FALSE, usec_is_support = RT_FALSE;
+static struct
+{
+    rt_tick_t tick;
+    rt_uint64_t ms;
+    rt_bool_t valid;
+} ulog_time_cache;
+
+static rt_bool_t _ulog_get_timestamp(rt_tick_t *tick, rt_uint64_t *ms)
+{
+    rt_base_t level;
+    rt_tick_t elapsed;
+    rt_bool_t valid;
+
+    if (rt_in_thread_context())
+    {
+        struct timeval now = { 0 };
+
+        valid = gettimeofday(&now, RT_NULL) == 0 && now.tv_sec > 0;
+        if (valid)
+        {
+            if (!check_usec_support)
+            {
+                long old_usec = now.tv_usec;
+
+                /* Original subsecond probe; never sleep or read RTC in ISR. */
+                rt_thread_mdelay(10);
+                /* the time read after the probe decides the result, a failed read falls back to the tick */
+                valid = gettimeofday(&now, RT_NULL) == 0 && now.tv_sec > 0;
+                if (valid)
+                {
+                    usec_is_support = now.tv_usec != old_usec ? RT_TRUE : RT_FALSE;
+                }
+                check_usec_support = RT_TRUE;
+            }
+            *ms = (rt_uint64_t)now.tv_sec * 1000 + now.tv_usec / 1000;
+        }
+        /* Sample the tick after the probe so it matches the cached timestamp. */
+        *tick = rt_tick_get();
+
+        level = rt_spin_lock_irqsave(&ulog_time_lock);
+        ulog_time_cache.valid = valid;
+        if (valid)
+        {
+            ulog_time_cache.ms = *ms;
+            ulog_time_cache.tick = *tick;
+        }
+        rt_spin_unlock_irqrestore(&ulog_time_lock, level);
+        return valid;
+    }
+
+    level = rt_spin_lock_irqsave(&ulog_time_lock);
+    *tick = rt_tick_get();
+    elapsed = *tick - ulog_time_cache.tick;
+    valid = ulog_time_cache.valid && elapsed <= RT_TICK_MAX / 2;
+    *ms = ulog_time_cache.ms;
+    rt_spin_unlock_irqrestore(&ulog_time_lock, level);
+
+    if (valid)
+    {
+        *ms += (rt_uint64_t)elapsed * 1000 / RT_TICK_PER_SECOND;
+    }
+    return valid;
+}
+#endif /* ULOG_OUTPUT_TIME && ULOG_TIME_USING_TIMESTAMP */
+
 rt_size_t ulog_strcpy(rt_size_t cur_len, char *dst, const char *src)
 {
     const char *src_old = src;
@@ -250,14 +319,11 @@ static char *get_log_buf(void)
 
 rt_weak rt_size_t ulog_head_formater(char *log_buf, rt_uint32_t level, const char *tag)
 {
-    /* the caller has locker, so it can use static variable for reduce stack usage */
-    static rt_size_t log_len;
+    rt_size_t log_len = 0;
 
     RT_ASSERT(log_buf);
     RT_ASSERT(level <= LOG_LVL_DBG);
     RT_ASSERT(tag);
-
-    log_len = 0;
 
 #ifdef ULOG_USING_COLOR
     /* add CSI start sign and color info */
@@ -273,49 +339,37 @@ rt_weak rt_size_t ulog_head_formater(char *log_buf, rt_uint32_t level, const cha
 #ifdef ULOG_OUTPUT_TIME
     /* add time info */
     {
+        rt_tick_t tick;
 #ifdef ULOG_TIME_USING_TIMESTAMP
-        static struct timeval now;
-        static struct tm *tm, tm_tmp;
-        static rt_bool_t check_usec_support = RT_FALSE, usec_is_support = RT_FALSE;
-        time_t t = (time_t)0;
+        rt_uint64_t ms;
+        if (_ulog_get_timestamp(&tick, &ms))
+        {
+            time_t seconds = (time_t)(ms / 1000);
+            struct tm tm;
 
-        if (gettimeofday(&now, RT_NULL) >= 0)
-        {
-            t = now.tv_sec;
-        }
-        tm = localtime_r(&t, &tm_tmp);
-        /* show the time format MM-DD HH:MM:SS */
-        rt_snprintf(log_buf + log_len, ULOG_LINE_BUF_SIZE - log_len, "%02d-%02d %02d:%02d:%02d", tm->tm_mon + 1,
-                    tm->tm_mday, tm->tm_hour, tm->tm_min, tm->tm_sec);
-        /* check the microseconds support when kernel is startup */
-        if (t > 0 && !check_usec_support && rt_thread_self() != RT_NULL)
-        {
-            long old_usec = now.tv_usec;
-            /* delay some time for wait microseconds changed */
-            rt_thread_mdelay(10);
-            gettimeofday(&now, RT_NULL);
-            check_usec_support = RT_TRUE;
-            /* the microseconds is not equal between two gettimeofday calls */
-            if (now.tv_usec != old_usec)
+            localtime_r(&seconds, &tm);
+            rt_snprintf(log_buf + log_len, ULOG_LINE_BUF_SIZE - log_len,
+                        "%02d-%02d %02d:%02d:%02d", tm.tm_mon + 1,
+                        tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
+            if (usec_is_support)
             {
-                usec_is_support = RT_TRUE;
+                log_len += rt_strlen(log_buf + log_len);
+                rt_snprintf(log_buf + log_len, ULOG_LINE_BUF_SIZE - log_len,
+                            ".%03d", (int)(ms % 1000));
             }
         }
-        if (usec_is_support)
-        {
-            /* show the millisecond */
-            log_len += rt_strlen(log_buf + log_len);
-            rt_snprintf(log_buf + log_len, ULOG_LINE_BUF_SIZE - log_len, ".%03d", now.tv_usec / 1000);
-        }
-
-#else
-        static rt_size_t tick_len = 0;
-
-        log_buf[log_len] = '[';
-        tick_len = ulog_ultoa(log_buf + log_len + 1, rt_tick_get());
-        log_buf[log_len + 1 + tick_len] = ']';
-        log_buf[log_len + 1 + tick_len + 1] = '\0';
+        else
 #endif /* ULOG_TIME_USING_TIMESTAMP */
+        {
+            rt_size_t tick_len;
+#ifndef ULOG_TIME_USING_TIMESTAMP
+            tick = rt_tick_get();
+#endif
+            log_buf[log_len] = '[';
+            tick_len = ulog_ultoa(log_buf + log_len + 1, tick);
+            log_buf[log_len + 1 + tick_len] = ']';
+            log_buf[log_len + 1 + tick_len + 1] = '\0';
+        }
 
         log_len += rt_strlen(log_buf + log_len);
     }
@@ -376,8 +430,7 @@ rt_weak rt_size_t ulog_head_formater(char *log_buf, rt_uint32_t level, const cha
 
 rt_weak rt_size_t ulog_tail_formater(char *log_buf, rt_size_t log_len, rt_bool_t newline, rt_uint32_t level)
 {
-    /* the caller has locker, so it can use static variable for reduce stack usage */
-    static rt_size_t newline_len;
+    rt_size_t newline_len;
 
     RT_ASSERT(log_buf);
     newline_len = rt_strlen(ULOG_NEWLINE_SIGN);
@@ -465,9 +518,8 @@ static void ulog_no_enough_buffer_printf(void)
 rt_weak rt_size_t ulog_formater(char *log_buf, rt_uint32_t level, const char *tag, rt_bool_t newline,
                                 const char *format, va_list args)
 {
-    /* the caller has locker, so it can use static variable for reduce stack usage */
-    static rt_size_t log_len;
-    static int fmt_result;
+    rt_size_t log_len;
+    int fmt_result;
 
     RT_ASSERT(log_buf);
     RT_ASSERT(format);
@@ -494,9 +546,8 @@ rt_weak rt_size_t ulog_formater(char *log_buf, rt_uint32_t level, const char *ta
 rt_weak rt_size_t ulog_hex_formater(char *log_buf, const char *tag, const rt_uint8_t *buf, rt_size_t size, rt_size_t width, rt_base_t addr)
 {
 #define __is_print(ch) ((unsigned int)((ch) - ' ') < 127u - ' ')
-    /* the caller has locker, so it can use static variable for reduce stack usage */
-    static rt_size_t log_len, j;
-    static int fmt_result;
+    rt_size_t log_len, j;
+    int fmt_result;
     char dump_string[8];
 
     RT_ASSERT(log_buf);
@@ -683,6 +734,36 @@ static void do_output(rt_uint32_t level, const char *tag, rt_bool_t is_raw, cons
     }
 }
 
+/* guard against recursive logging from a synchronous backend, shared by all
+ * the output paths so that the context path behaves the same way */
+static rt_bool_t ulog_voutput_recursion = RT_FALSE;
+
+static void _ulog_output_recursive(const char *format, va_list args, rt_bool_t newline)
+{
+#ifdef RT_CONSOLEBUF_SIZE
+    static char thread_buffer[RT_CONSOLEBUF_SIZE];
+#else
+    static char thread_buffer[ULOG_LINE_BUF_SIZE];
+#endif
+    char *text = thread_buffer;
+
+#ifdef ULOG_USING_ISR_LOG
+    static char isr_buffer[sizeof(thread_buffer)];
+
+    /* The output mutex and ISR spinlock protect separate buffers. */
+    if (rt_interrupt_get_nest() != 0)
+    {
+        text = isr_buffer;
+    }
+#endif
+    rt_vsnprintf(text, sizeof(thread_buffer), format, args);
+    rt_kputs(text);
+    if (newline)
+    {
+        rt_kputs(ULOG_NEWLINE_SIGN);
+    }
+}
+
 /**
  * output the log by variable argument list
  *
@@ -696,15 +777,11 @@ static void do_output(rt_uint32_t level, const char *tag, rt_bool_t is_raw, cons
  * @param format output format
  * @param args variable argument list
  */
-/* guard against recursive logging from a synchronous backend, shared by all
- * the output paths so that the context path behaves the same way */
-static rt_bool_t ulog_voutput_recursion = RT_FALSE;
-
 void ulog_voutput(rt_uint32_t level, const char *tag, rt_bool_t newline, const rt_uint8_t *hex_buf, rt_size_t hex_size,
                   rt_size_t hex_width, rt_base_t hex_addr, const char *format, va_list args)
 {
     char *log_buf = RT_NULL;
-    static rt_size_t log_len = 0;
+    rt_size_t log_len;
 
     RT_ASSERT(tag);
     RT_ASSERT((format && !hex_buf) || (!format && hex_buf));
@@ -741,6 +818,10 @@ void ulog_voutput(rt_uint32_t level, const char *tag, rt_bool_t newline, const r
 
     /* get log buffer */
     log_buf = get_log_buf();
+    if (log_buf == RT_NULL)
+    {
+        return;
+    }
 
     /* lock output */
     output_lock();
@@ -748,11 +829,7 @@ void ulog_voutput(rt_uint32_t level, const char *tag, rt_bool_t newline, const r
     /* If there is a recursion, we use a simple way */
     if ((ulog_voutput_recursion == RT_TRUE) && (hex_buf == RT_NULL))
     {
-        rt_kprintf(format, args);
-        if (newline == RT_TRUE)
-        {
-            rt_kprintf(ULOG_NEWLINE_SIGN);
-        }
+        _ulog_output_recursive(format, args, newline);
         output_unlock();
         return;
     }
@@ -955,7 +1032,7 @@ static void ulog_voutput_ctx(rt_uint32_t level, const char *tag, rt_bool_t newli
                              const char *func, rt_int32_t line, const char *format, va_list args)
 {
     char *log_buf = RT_NULL;
-    static rt_size_t log_len = 0;
+    rt_size_t log_len;
     rt_size_t ctx_size = 0;
     int fmt_result;
 
@@ -995,31 +1072,17 @@ static void ulog_voutput_ctx(rt_uint32_t level, const char *tag, rt_bool_t newli
 
     /* get log buffer */
     log_buf = get_log_buf();
+    if (log_buf == RT_NULL)
+    {
+        return;
+    }
 
     /* lock output */
     output_lock();
 
     if (ulog_voutput_recursion == RT_TRUE)
     {
-        /* a synchronous backend is logging again: format into a static buffer
-         * as wide as the console buffer and print it directly, so that the
-         * va_list is never handed to rt_kprintf() as an ordinary argument.
-         * The buffer follows RT_CONSOLEBUF_SIZE, not ULOG_LINE_BUF_SIZE: the
-         * message is going to the console, and it must not be cut by the ulog
-         * line buffer before rt_kprintf() gets a chance to print it. */
-#ifdef RT_CONSOLEBUF_SIZE
-        static char recursion_buf[RT_CONSOLEBUF_SIZE];
-#else
-        static char recursion_buf[ULOG_LINE_BUF_SIZE];
-#endif
-
-        rt_vsnprintf(recursion_buf, sizeof(recursion_buf), format, args);
-        rt_kprintf("%s", recursion_buf);
-
-        if (newline == RT_TRUE)
-        {
-            rt_kprintf(ULOG_NEWLINE_SIGN);
-        }
+        _ulog_output_recursive(format, args, newline);
 
         output_unlock();
         return;
@@ -1135,15 +1198,18 @@ void ulog_raw(const char *format, ...)
 
     RT_ASSERT(ulog.init_ok);
 
+    log_buf = get_log_buf();
+    if (log_buf == RT_NULL)
+    {
+        return;
+    }
+
 #ifdef ULOG_USING_ASYNC_OUTPUT
     if (ulog.async_rb == RT_NULL)
     {
         ulog.async_rb = rt_ringbuffer_create(ULOG_ASYNC_OUTPUT_BUF_SIZE);
     }
 #endif
-
-    /* get log buffer */
-    log_buf = get_log_buf();
 
     /* lock output */
     output_lock();
@@ -1874,6 +1940,17 @@ int ulog_init(void)
     rt_mutex_init(&ulog.output_locker, "ulog", RT_IPC_FLAG_PRIO);
     ulog.output_lock_enabled = RT_TRUE;
     rt_slist_init(&ulog.backend_list);
+
+#if defined(ULOG_OUTPUT_TIME) && defined(ULOG_TIME_USING_TIMESTAMP)
+    {
+        rt_base_t level;
+
+        /* the time cache stays invalid until a thread reads the time again */
+        level = rt_spin_lock_irqsave(&ulog_time_lock);
+        ulog_time_cache.valid = RT_FALSE;
+        rt_spin_unlock_irqrestore(&ulog_time_lock, level);
+    }
+#endif /* ULOG_OUTPUT_TIME && ULOG_TIME_USING_TIMESTAMP */
 
 #ifdef ULOG_USING_FILTER
     rt_slist_init(ulog_tag_lvl_list_get());
