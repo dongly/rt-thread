@@ -55,6 +55,23 @@ if RT_USING_LWIP
             select NETDEV_IPV6_SCOPES if RT_USING_LWIP212 || RT_USING_LWIP221
     endif
 
+    config RT_LWIP_NETIF_HOSTNAME
+        bool "Enable netif hostname (DHCP option 12)"
+        select RT_USING_HOSTNAME
+        default y
+
+    choice RT_LWIP_HOSTNAME_SEL
+        prompt "Hostname format"
+        depends on RT_LWIP_NETIF_HOSTNAME
+        default RT_LWIP_HOSTNAME_SYSTEM
+
+        config RT_LWIP_HOSTNAME_SYSTEM
+            bool "System hostname"
+
+        config RT_LWIP_HOSTNAME_APPEND_MAC
+            bool "System hostname + interface MAC"
+    endchoice
+
     config RT_LWIP_MEM_ALIGNMENT
         int "Memory alignment"
         default 8 if ARCH_CPU_64BIT

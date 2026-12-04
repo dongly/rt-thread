@@ -74,8 +74,91 @@
 #endif /* LWIP_IPV6 */
 
 #if LWIP_NETIF_HOSTNAME
-#define LWIP_HOSTNAME_LEN 16
+#include <unistd.h>
+#if LWIP_DHCP && LWIP_VERSION_MAJOR >= 2
+#include <lwip/prot/dhcp.h>
 #endif
+
+#if LWIP_DHCP
+/**
+ * @def LWIP_HOSTNAME_DHCP_OVERHEAD
+ * Budget for DHCPREQUEST: message type, max message size, requested IP,
+ * server ID, parameter list (header + up to five entries), hostname header
+ * and END. Reserve room for any extra parameter list entries as well.
+ */
+#define LWIP_HOSTNAME_DHCP_OVERHEAD (3 + 4 + 6 + 6 + 2 + 5 + 2 + 1)
+#ifdef DHCP_ADD_EXTRA_REQUEST_OPTIONS
+static const u8_t hostname_dhcp_extra_options[] = {0 DHCP_ADD_EXTRA_REQUEST_OPTIONS};
+#define LWIP_HOSTNAME_DHCP_EXTRA (sizeof(hostname_dhcp_extra_options) - 1)
+#else
+#define LWIP_HOSTNAME_DHCP_EXTRA 0
+#endif
+#endif /* LWIP_DHCP */
+
+static void eth_netif_refresh_hostname(struct netif *netif, struct eth_device *dev)
+{
+    char *hostname = dev->hostname;
+    size_t max_len = sizeof(dev->hostname) - 1;
+    size_t name_len;
+
+#if LWIP_DHCP
+    const size_t overhead = LWIP_HOSTNAME_DHCP_OVERHEAD + LWIP_HOSTNAME_DHCP_EXTRA;
+    size_t dhcp_max_len = DHCP_OPTIONS_LEN > overhead ? DHCP_OPTIONS_LEN - overhead : 0;
+
+    if (max_len > dhcp_max_len)
+    {
+        max_len = dhcp_max_len;
+    }
+#endif
+
+    netif->hostname = RT_NULL;
+    if (gethostname(hostname, RT_NAME_MAX) != 0)
+    {
+        return;
+    }
+    name_len = rt_strlen(hostname);
+    if (name_len > max_len)
+    {
+        return;
+    }
+
+#ifdef RT_LWIP_HOSTNAME_APPEND_MAC
+    if (netif->hwaddr_len >= 2 && netif->hwaddr_len <= sizeof(netif->hwaddr) &&
+        name_len + 5 <= max_len)
+    {
+        rt_bool_t all_zero = RT_TRUE;
+        rt_bool_t all_ff = RT_TRUE;
+        size_t i;
+
+        for (i = 0; i < netif->hwaddr_len; i++)
+        {
+            all_zero = all_zero && netif->hwaddr[i] == 0;
+            all_ff = all_ff && netif->hwaddr[i] == 0xff;
+        }
+        if (!all_zero && !all_ff)
+        {
+            rt_snprintf(hostname + name_len, sizeof(dev->hostname) - name_len, "_%02x%02x",
+                        (unsigned int)netif->hwaddr[i - 2], (unsigned int)netif->hwaddr[i - 1]);
+        }
+    }
+#endif
+    netif->hostname = hostname;
+}
+
+#if LWIP_DHCP
+static err_t ethernetif_linkoutput(struct netif *netif, struct pbuf *p);
+
+static err_t eth_netif_start_dhcp(struct netif *netif)
+{
+    /* The netdev DHCP operation is also used by non-Ethernet netifs. */
+    if (netif->linkoutput == ethernetif_linkoutput && netif->state != RT_NULL)
+    {
+        eth_netif_refresh_hostname(netif, netif->state);
+    }
+    return dhcp_start(netif);
+}
+#endif
+#endif /* LWIP_NETIF_HOSTNAME */
 
 #define netifapi_netif_set_link_up(n)      netifapi_netif_common(n, netif_set_link_up, NULL)
 #define netifapi_netif_set_link_down(n)    netifapi_netif_common(n, netif_set_link_down, NULL)
@@ -190,18 +273,27 @@ static int lwip_netdev_set_dns_server(struct netdev *netdev, uint8_t dns_num, ip
 #ifdef RT_LWIP_DHCP
 static int lwip_netdev_set_dhcp(struct netdev *netif, rt_bool_t is_enabled)
 {
-    netdev_low_level_set_dhcp_status(netif, is_enabled);
+    struct netif *lwip_netif = (struct netif *)netif->user_data;
+    err_t result;
 
     if(RT_TRUE == is_enabled)
     {
-        dhcp_start((struct netif *)netif->user_data);
+#if LWIP_NETIF_HOSTNAME
+        result = netifapi_netif_common(lwip_netif, NULL, eth_netif_start_dhcp);
+#else
+        result = netifapi_dhcp_start(lwip_netif);
+#endif
     }
     else
     {
-        dhcp_stop((struct netif *)netif->user_data);
+        result = netifapi_dhcp_stop(lwip_netif);
     }
 
-    return ERR_OK;
+    if (result == ERR_OK)
+    {
+        netdev_low_level_set_dhcp_status(netif, is_enabled);
+    }
+    return result;
 }
 #endif /* RT_LWIP_DHCP */
 
@@ -581,7 +673,11 @@ static err_t eth_netif_device_init(struct netif *netif)
 
 #if LWIP_DHCP
         /* if this interface uses DHCP, start the DHCP client */
+#if LWIP_NETIF_HOSTNAME
+        eth_netif_start_dhcp(netif);
+#else
         dhcp_start(netif);
+#endif
 #endif
 
         if (ethif->flags & ETHIF_LINK_PHYUP)
@@ -605,12 +701,7 @@ static err_t eth_netif_device_init(struct netif *netif)
 rt_err_t eth_device_init_with_flag(struct eth_device *dev, const char *name, rt_uint16_t flags)
 {
     struct netif* netif;
-#if LWIP_NETIF_HOSTNAME
-    char *hostname = RT_NULL;
-    netif = (struct netif*) rt_calloc (1, sizeof(struct netif) + LWIP_HOSTNAME_LEN);
-#else
     netif = (struct netif*) rt_calloc (1, sizeof(struct netif));
-#endif
     if (netif == RT_NULL)
     {
         rt_kprintf("malloc netif failed\n");
@@ -644,10 +735,7 @@ rt_err_t eth_device_init_with_flag(struct eth_device *dev, const char *name, rt_
     rt_device_control(&(dev->parent), NIOCTL_GADDR, netif->hwaddr);
 
 #if LWIP_NETIF_HOSTNAME
-    /* Initialize interface hostname */
-    hostname = (char *)netif + sizeof(struct netif);
-    rt_sprintf(hostname, "rtthread_%02x%02x", name[0], name[1]);
-    netif->hostname = hostname;
+    eth_netif_refresh_hostname(netif, dev);
 #endif /* LWIP_NETIF_HOSTNAME */
 
     /* if tcp thread has been started up, we add this netif to the system */
@@ -788,12 +876,7 @@ static err_t af_unix_eth_netif_device_init(struct netif *netif)
 rt_err_t af_unix_eth_device_init_with_flag(struct eth_device *dev, const char *name, rt_uint16_t flags)
 {
     struct netif* netif;
-#if LWIP_NETIF_HOSTNAME
-    char *hostname = RT_NULL;
-    netif = (struct netif*) rt_calloc (1, sizeof(struct netif) + LWIP_HOSTNAME_LEN);
-#else
     netif = (struct netif*) rt_calloc (1, sizeof(struct netif));
-#endif
     if (netif == RT_NULL)
     {
         rt_kprintf("malloc netif failed\n");
@@ -827,10 +910,7 @@ rt_err_t af_unix_eth_device_init_with_flag(struct eth_device *dev, const char *n
     rt_device_control(&(dev->parent), NIOCTL_GADDR, netif->hwaddr);
 
 #if LWIP_NETIF_HOSTNAME
-    /* Initialize interface hostname */
-    hostname = (char *)netif + sizeof(struct netif);
-    rt_sprintf(hostname, "rtthread_%02x%02x", name[0], name[1]);
-    netif->hostname = hostname;
+    eth_netif_refresh_hostname(netif, dev);
 #endif /* LWIP_NETIF_HOSTNAME */
 
     /* if tcp thread has been started up, we add this netif to the system */

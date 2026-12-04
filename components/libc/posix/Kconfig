@@ -1,5 +1,17 @@
 menu "POSIX (Portable Operating System Interface) layer"
 
+config RT_USING_HOSTNAME
+    bool "Enable system hostname"
+    default n
+
+config RT_HOSTNAME
+    string "Default system hostname"
+    depends on RT_USING_HOSTNAME
+    default "rt-thread"
+    help
+        Use 1 to RT_NAME_MAX - 1 printable ASCII characters without spaces.
+        Adjust this value if you configure a smaller RT_NAME_MAX.
+
 config RT_USING_POSIX_FS
     bool "Enable POSIX file system and I/O"
     select RT_USING_DFS

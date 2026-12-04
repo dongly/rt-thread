@@ -5,6 +5,7 @@ from building import *
 
 cwd = GetCurrentDir()
 objs = []
+objs += DefineGroup('POSIX', ['hostname.c'], depend=['RT_USING_HOSTNAME'])
 list = os.listdir(cwd)
 
 for d in list:
