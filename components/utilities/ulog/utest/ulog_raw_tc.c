@@ -61,6 +61,7 @@ enum
 /* statistics collected by the output callback of the test backend */
 struct utest_ulog_raw_stat
 {
+    rt_size_t last_len;       /* byte count reported by the last raw callback */
     rt_uint32_t calls;        /* raw logs received by the test backend */
     rt_uint32_t matched;      /* received raw logs holding the expected text */
     rt_uint32_t level_errors; /* received raw logs with another level than debug */
@@ -74,10 +75,13 @@ struct utest_ulog_raw_stat
 static struct ulog_backend utest_backend;
 static struct utest_ulog_raw_stat utest_stat;
 static RT_DEFINE_SPINLOCK(utest_stat_lock);
+static rt_thread_t utest_thread;
 static volatile rt_uint32_t utest_nested_state;
 static rt_bool_t utest_backend_registered;
 static const char *utest_raw_expect;   /* text the raw logs are expected to hold */
 static rt_size_t utest_raw_expect_len; /* length of the expected text */
+static char utest_raw_long[ULOG_LINE_BUF_SIZE + 16];
+static char utest_raw_truncated[ULOG_LINE_BUF_SIZE];
 
 /* Take a snapshot of the statistics. */
 static void utest_stat_get(struct utest_ulog_raw_stat *stat)
@@ -101,10 +105,10 @@ static void utest_stat_clear(void)
 }
 
 /* Set the text the next raw logs are expected to hold. */
-static void utest_raw_expect_set(const char *text)
+static void utest_raw_expect_set(const char *text, rt_size_t len)
 {
     utest_raw_expect = text;
-    utest_raw_expect_len = rt_strlen(text);
+    utest_raw_expect_len = len;
 }
 
 /* Count the log received by the test backend. */
@@ -125,6 +129,7 @@ static void utest_backend_count(rt_uint32_t level, const char *tag, rt_bool_t is
     }
 
     utest_stat.calls++;
+    utest_stat.last_len = len;
     if (level != LOG_LVL_DBG)
     {
         utest_stat.level_errors++;
@@ -133,7 +138,8 @@ static void utest_backend_count(rt_uint32_t level, const char *tag, rt_bool_t is
     {
         utest_stat.tag_errors++;
     }
-    if ((len == utest_raw_expect_len) && (rt_strcmp(text, utest_raw_expect) == 0))
+    if ((utest_raw_expect != RT_NULL) && (len == utest_raw_expect_len) &&
+        (rt_memcmp(text, utest_raw_expect, len) == 0))
     {
         utest_stat.matched++;
     }
@@ -155,17 +161,15 @@ static void utest_backend_count(rt_uint32_t level, const char *tag, rt_bool_t is
 static void utest_backend_output(struct ulog_backend *backend, rt_uint32_t level, const char *tag,
                                  rt_bool_t is_raw, const char *log, rt_size_t len)
 {
-    char text[ULOG_LINE_BUF_SIZE + 1];
     rt_base_t irq_level;
-    rt_size_t copy_len;
     rt_bool_t is_test_log;
 
     RT_UNUSED(backend);
 
-    /* the log line is not terminated */
-    copy_len = (len < sizeof(text) - 1) ? len : (sizeof(text) - 1);
-    rt_memcpy(text, log, copy_len);
-    text[copy_len] = '\0';
+    if (rt_thread_self() != utest_thread || rt_interrupt_get_nest() != 0)
+    {
+        return;
+    }
 
     /* the log line of the test is identified by its tag, the raw logs have the empty tag */
     is_test_log = (rt_bool_t)((is_raw == RT_FALSE) && (tag != RT_NULL) && (rt_strcmp(tag, UTEST_ULOG_RAW_TAG) == 0));
@@ -195,7 +199,7 @@ static void utest_backend_output(struct ulog_backend *backend, rt_uint32_t level
 #endif
 
     irq_level = rt_spin_lock_irqsave(&utest_stat_lock);
-    utest_backend_count(level, tag, is_raw, text, len);
+    utest_backend_count(level, tag, is_raw, log, len);
     rt_spin_unlock_irqrestore(&utest_stat_lock, irq_level);
 }
 
@@ -204,7 +208,7 @@ static void ulog_raw_output_test(void)
 {
     struct utest_ulog_raw_stat stat;
 
-    utest_raw_expect_set(UTEST_ULOG_RAW_BODY);
+    utest_raw_expect_set(UTEST_ULOG_RAW_BODY, sizeof(UTEST_ULOG_RAW_BODY) - 1);
     utest_stat_clear();
 
     ulog_raw("%s", UTEST_ULOG_RAW_BODY);
@@ -225,21 +229,52 @@ static void ulog_raw_format_test(void)
     struct utest_ulog_raw_stat stat;
 
     /* ulog_raw() adds no new line, the text is output as it is */
-    utest_raw_expect_set(UTEST_ULOG_RAW_BODY);
+    utest_raw_expect_set(UTEST_ULOG_RAW_BODY, sizeof(UTEST_ULOG_RAW_BODY) - 1);
     utest_stat_clear();
     ulog_raw("%s", UTEST_ULOG_RAW_BODY);
 
-    utest_raw_expect_set(UTEST_ULOG_RAW_BODY "\n");
+    utest_raw_expect_set(UTEST_ULOG_RAW_BODY "\n", sizeof(UTEST_ULOG_RAW_BODY "\n") - 1);
     ulog_raw("%s\n", UTEST_ULOG_RAW_BODY);
 
     /* the format arguments are formatted into the text */
-    utest_raw_expect_set(UTEST_ULOG_RAW_FORMAT_BODY);
+    utest_raw_expect_set(UTEST_ULOG_RAW_FORMAT_BODY, sizeof(UTEST_ULOG_RAW_FORMAT_BODY) - 1);
     ulog_raw("value %d END", 7);
 
     utest_stat_get(&stat);
     uassert_int_equal(stat.calls, 3);
     uassert_int_equal(stat.matched, 3);
     uassert_int_equal(stat.unflagged, 0);
+
+    /* A truncated raw record includes the NUL written by rt_vsnprintf(). */
+    ulog_raw("%0*d", ULOG_LINE_BUF_SIZE + 100, 1);
+    utest_stat_get(&stat);
+    uassert_int_equal(stat.calls, 4);
+    uassert_int_equal(stat.last_len, ULOG_LINE_BUF_SIZE);
+}
+
+static void ulog_raw_long_test(void)
+{
+    struct utest_ulog_raw_stat stat;
+    rt_size_t i;
+
+    for (i = 0; i < sizeof(utest_raw_long) - 1; i++)
+    {
+        utest_raw_long[i] = '0' + i % 10;
+    }
+    utest_raw_long[i] = '\0';
+    rt_memcpy(utest_raw_truncated, utest_raw_long, sizeof(utest_raw_truncated) - 1);
+    /* Synchronous raw output includes the formatted buffer's terminating NUL when truncated. */
+    utest_raw_truncated[sizeof(utest_raw_truncated) - 1] = '\0';
+    utest_raw_expect_set(utest_raw_truncated, sizeof(utest_raw_truncated));
+    utest_stat_clear();
+    ulog_raw("%s", utest_raw_long);
+
+    utest_stat_get(&stat);
+    uassert_int_equal(stat.calls, 1);
+    uassert_int_equal(stat.matched, 1);
+    uassert_int_equal(stat.unflagged, 0);
+    uassert_int_equal(stat.level_errors, 0);
+    uassert_int_equal(stat.tag_errors, 0);
 }
 
 #ifdef RT_UTEST_ULOG_RAW_RECURSION
@@ -276,21 +311,18 @@ static rt_err_t utest_tc_init(void)
     rt_memset(&utest_backend, 0, sizeof(utest_backend));
     utest_backend.output = utest_backend_output;
     utest_backend_registered = RT_FALSE;
-
-#ifdef ULOG_USING_ASYNC_OUTPUT
-    /* the raw logs are output synchronously, so they are received one by one before they are checked */
-    ulog_async_output_enabled(RT_FALSE);
-#endif
+    utest_thread = rt_thread_self();
 
     if (ulog_backend_register(&utest_backend, UTEST_ULOG_BACKEND_NAME, RT_FALSE) != RT_EOK)
     {
-#ifdef ULOG_USING_ASYNC_OUTPUT
-        /* the framework does not call the cleanup when the initialization fails */
-        ulog_async_output_enabled(RT_TRUE);
-#endif
         return -RT_ERROR;
     }
     utest_backend_registered = RT_TRUE;
+
+#ifdef ULOG_USING_ASYNC_OUTPUT
+    /* Raw async output can coalesce records; inspect each synchronous callback instead. */
+    ulog_async_output_enabled(RT_FALSE);
+#endif
 
     return RT_EOK;
 }
@@ -315,6 +347,7 @@ static void testcase(void)
 {
     UTEST_UNIT_RUN(ulog_raw_output_test);
     UTEST_UNIT_RUN(ulog_raw_format_test);
+    UTEST_UNIT_RUN(ulog_raw_long_test);
 #ifdef RT_UTEST_ULOG_RAW_RECURSION
     UTEST_UNIT_RUN(ulog_raw_recursive_test);
 #endif

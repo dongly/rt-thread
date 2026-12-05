@@ -60,6 +60,7 @@
 /* statistics collected by the output callback of the test backend */
 struct utest_ulog_hex_stat
 {
+    rt_bool_t first_line_matches; /* all columns of the first normal-width line match */
     rt_uint32_t lines;          /* received lines holding the tag of the test */
     rt_uint32_t raw_lines;      /* received lines of the test flagged as raw */
     rt_uint32_t level_errors;   /* received lines of the test with another level than debug */
@@ -238,6 +239,13 @@ static void utest_backend_output(struct ulog_backend *backend, rt_uint32_t level
     }
 
     utest_stat.lines++;
+    if ((utest_stat.lines == 1) && (utest_hex_width == 8) && (utest_hex_size == 20))
+    {
+        const char *body = rt_strstr(text, ": ");
+
+        utest_stat.first_line_matches = (body != RT_NULL) &&
+                                        (rt_strcmp(body + 2, "0000-0008: 00 01 02 03 04 05 06 07    ........" ULOG_NEWLINE_SIGN) == 0);
+    }
     if (is_raw != RT_FALSE)
     {
         utest_stat.raw_lines++;
@@ -328,6 +336,7 @@ static void ulog_hexdump_width_test(void)
 
     /* the last line holds the remaining 4 bytes */
     uassert_int_equal(stat.lines, 3);
+    uassert_true(stat.first_line_matches);
     utest_hex_verify_common(&stat);
 }
 
