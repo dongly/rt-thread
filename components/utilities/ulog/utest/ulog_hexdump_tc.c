@@ -55,16 +55,49 @@
  */
 #define UTEST_ULOG_HEX_LONG_WIDTH    ULOG_LINE_BUF_SIZE /**< width of the long dump */
 #define UTEST_ULOG_HEX_LONG_SIZE     (UTEST_ULOG_HEX_LONG_WIDTH * 2 + 1)
-#define UTEST_ULOG_HEX_CUT_TOLERANCE 8 /**< bytes ulog reserves at the end of a cut line */
+#ifdef ULOG_USING_COLOR
+#define UTEST_ULOG_HEX_TAIL_RESERVE sizeof("\033[0m")
+#else
+#define UTEST_ULOG_HEX_TAIL_RESERVE sizeof("")
+#endif
+
+/* Two complete rows and a partial row: hex, group spacing, padding and ASCII. */
+static const char * const utest_hex_rows[] = {
+    "00 01 1F 20 41 7E 7F FF    ... A~.." ULOG_NEWLINE_SIGN,
+    "61 62 63 64 65 66 67 68    abcdefgh" ULOG_NEWLINE_SIGN,
+    "49 4A 00 4C                IJ.L" ULOG_NEWLINE_SIGN,
+};
+static const rt_uint8_t utest_hex_content[] = {
+    0x00,
+    0x01,
+    0x1f,
+    ' ',
+    'A',
+    '~',
+    0x7f,
+    0xff,
+    'a',
+    'b',
+    'c',
+    'd',
+    'e',
+    'f',
+    'g',
+    'h',
+    'I',
+    'J',
+    0x00,
+    'L',
+};
 
 /* statistics collected by the output callback of the test backend */
 struct utest_ulog_hex_stat
 {
-    rt_bool_t first_line_matches; /* all columns of the first normal-width line match */
     rt_uint32_t lines;          /* received lines holding the tag of the test */
     rt_uint32_t raw_lines;      /* received lines of the test flagged as raw */
     rt_uint32_t level_errors;   /* received lines of the test with another level than debug */
     rt_uint32_t addr_errors;    /* received lines of the test whose address column is not the offset of the line */
+    rt_uint32_t content_errors;
     rt_uint32_t overlong_lines; /* received lines of the test longer than the log line buffer */
     rt_uint32_t max_len;        /* largest length of the received lines of the test */
     rt_uint32_t min_len;        /* smallest length of the received lines of the test */
@@ -78,6 +111,7 @@ static ulog_backend_t utest_console_backend;
 static ulog_backend_filter_t utest_console_filter_old;
 static rt_uint32_t utest_hex_width; /* width the received lines are checked with */
 static rt_uint32_t utest_hex_size;  /* size of the buffer being dumped */
+static rt_bool_t utest_hex_check_content;
 static rt_uint8_t utest_hex_buf[UTEST_ULOG_HEX_SIZE];
 static rt_uint8_t utest_hex_long_buf[UTEST_ULOG_HEX_LONG_SIZE];
 
@@ -114,7 +148,7 @@ static rt_bool_t utest_console_filter(struct ulog_backend *backend, rt_uint32_t 
         return RT_FALSE;
     }
 
-    return RT_TRUE;
+    return utest_console_filter_old == RT_NULL || utest_console_filter_old(backend, level, tag, is_raw, log, len);
 }
 
 /**
@@ -174,30 +208,30 @@ static rt_bool_t utest_hex_number_get(const char **text, rt_uint32_t *number)
  * @param    addr is the pointer to the address the line starts with.
  * @param    end is the pointer to the address after the line.
  *
- * @return   RT_TRUE when the text holds the address range.
+ * @return   The text following the address column, or RT_NULL if it is invalid.
  */
-static rt_bool_t utest_hex_addr_get(const char *text, rt_uint32_t *addr, rt_uint32_t *end)
+static const char *utest_hex_addr_get(const char *text, rt_uint32_t *addr, rt_uint32_t *end)
 {
     const char *cur = rt_strstr(text, ": ");
 
     if (cur == RT_NULL)
     {
-        return RT_FALSE;
+        return RT_NULL;
     }
     cur += 2;
 
     if ((utest_hex_number_get(&cur, addr) == RT_FALSE) || (*cur != '-'))
     {
-        return RT_FALSE;
+        return RT_NULL;
     }
     cur++;
 
     if ((utest_hex_number_get(&cur, end) == RT_FALSE) || (cur[0] != ':') || (cur[1] != ' '))
     {
-        return RT_FALSE;
+        return RT_NULL;
     }
 
-    return RT_TRUE;
+    return cur + 2;
 }
 
 /**
@@ -216,36 +250,27 @@ static rt_bool_t utest_hex_addr_get(const char *text, rt_uint32_t *addr, rt_uint
 static void utest_backend_output(struct ulog_backend *backend, rt_uint32_t level, const char *tag,
                                  rt_bool_t is_raw, const char *log, rt_size_t len)
 {
-    char text[ULOG_LINE_BUF_SIZE + 1];
+    static char text[ULOG_LINE_BUF_SIZE + 1];
     rt_base_t irq_level;
     rt_size_t copy_len;
+    const char *content;
     rt_uint32_t addr = 0;
     rt_uint32_t end = 0;
     rt_uint32_t offset, last;
 
     RT_UNUSED(backend);
 
-    /* the log line is not terminated */
+    if ((tag == RT_NULL) || (rt_strcmp(tag, UTEST_ULOG_HEX_TAG) != 0))
+    {
+        return;
+    }
+
+    irq_level = rt_spin_lock_irqsave(&utest_stat_lock);
     copy_len = (len < sizeof(text) - 1) ? len : (sizeof(text) - 1);
     rt_memcpy(text, log, copy_len);
     text[copy_len] = '\0';
 
-    irq_level = rt_spin_lock_irqsave(&utest_stat_lock);
-    if ((tag == RT_NULL) || (rt_strcmp(tag, UTEST_ULOG_HEX_TAG) != 0))
-    {
-        /* a log line of another module */
-        rt_spin_unlock_irqrestore(&utest_stat_lock, irq_level);
-        return;
-    }
-
     utest_stat.lines++;
-    if ((utest_stat.lines == 1) && (utest_hex_width == 8) && (utest_hex_size == 20))
-    {
-        const char *body = rt_strstr(text, ": ");
-
-        utest_stat.first_line_matches = (body != RT_NULL) &&
-                                        (rt_strcmp(body + 2, "0000-0008: 00 01 02 03 04 05 06 07    ........" ULOG_NEWLINE_SIGN) == 0);
-    }
     if (is_raw != RT_FALSE)
     {
         utest_stat.raw_lines++;
@@ -274,9 +299,20 @@ static void utest_backend_output(struct ulog_backend *backend, rt_uint32_t level
     {
         last = utest_hex_size;
     }
-    if ((utest_hex_addr_get(text, &addr, &end) == RT_FALSE) || (addr != offset) || (end != last))
+    content = utest_hex_addr_get(text, &addr, &end);
+    if ((content == RT_NULL) || (addr != offset) || (end != last))
     {
         utest_stat.addr_errors++;
+    }
+    if (utest_hex_check_content && content != RT_NULL)
+    {
+        rt_size_t row = utest_stat.lines - 1;
+
+        if (row >= sizeof(utest_hex_rows) / sizeof(utest_hex_rows[0]) ||
+            rt_strcmp(content, utest_hex_rows[row]) != 0)
+        {
+            utest_stat.content_errors++;
+        }
     }
 
     rt_spin_unlock_irqrestore(&utest_stat_lock, irq_level);
@@ -289,6 +325,7 @@ static void utest_hex_dump(rt_size_t width, const rt_uint8_t *buf, rt_size_t siz
     /* the lines are checked with the width ulog_hexdump() really uses */
     utest_hex_width = check_width;
     utest_hex_size = size;
+    utest_hex_check_content = buf == utest_hex_content;
     utest_stat_clear();
 
     ulog_hexdump(UTEST_ULOG_HEX_TAG, width, buf, size);
@@ -306,6 +343,7 @@ static void utest_hex_verify_common(const struct utest_ulog_hex_stat *stat)
 
     /* the address column of every line holds the offset of the line in the dumped buffer */
     uassert_int_equal(stat->addr_errors, 0);
+    uassert_int_equal(stat->content_errors, 0);
 
     /* every line fits in the log line buffer of ulog */
     uassert_int_equal(stat->overlong_lines, 0);
@@ -332,11 +370,10 @@ static void ulog_hexdump_width_test(void)
 {
     struct utest_ulog_hex_stat stat;
 
-    utest_hex_dump(8, utest_hex_buf, 20, 8, &stat);
+    utest_hex_dump(8, utest_hex_content, sizeof(utest_hex_content), 8, &stat);
 
     /* the last line holds the remaining 4 bytes */
     uassert_int_equal(stat.lines, 3);
-    uassert_true(stat.first_line_matches);
     utest_hex_verify_common(&stat);
 }
 
@@ -379,12 +416,23 @@ static void ulog_hexdump_long_test(void)
     utest_hex_verify_common(&stat);
 
     /* every line is cut, its length is close to the size of the log line buffer */
-    uassert_true(stat.min_len >= (ULOG_LINE_BUF_SIZE - UTEST_ULOG_HEX_CUT_TOLERANCE));
+    uassert_int_equal(stat.min_len, ULOG_LINE_BUF_SIZE - UTEST_ULOG_HEX_TAIL_RESERVE);
+    uassert_int_equal(stat.max_len, stat.min_len);
 }
 
 static rt_err_t utest_tc_init(void)
 {
     rt_uint32_t i;
+
+#if defined(ULOG_USING_ASYNC_OUTPUT) && !defined(RT_USING_CI_ACTION)
+    return RT_EOK;
+#endif
+
+#if defined(ULOG_USING_ASYNC_OUTPUT) && defined(RT_USING_CI_ACTION)
+    /* Flush while async is enabled; disabling it also stops queue consumption. */
+    ulog_flush();
+    ulog_async_output_enabled(RT_FALSE);
+#endif
 
     utest_stat_clear();
     rt_memset(&utest_backend, 0, sizeof(utest_backend));
