@@ -142,12 +142,22 @@ struct utest_out_line
 };
 
 #ifdef ULOG_USING_FILTER
+/* the tags whose level filters are reset while the test runs */
+static const char * const utest_out_filter_tags[] =
+{
+    UTEST_OUT_TAG,
+    UTEST_OUT_NESTED_TAG,
+    UTEST_OUT_FILTER_TAG,
+};
+#define UTEST_OUT_FILTER_TAGS_NUM (sizeof(utest_out_filter_tags) / sizeof(utest_out_filter_tags[0]))
+
 /* the filter settings used before the test, they are restored when the test is done */
 struct utest_out_filter
 {
-    rt_uint32_t level;                        /* global filter level */
-    rt_uint32_t tag_level;                    /* level filter of the tag of the filter test */
-    char keyword[ULOG_FILTER_KW_MAX_LEN + 1]; /* global filter keyword */
+    rt_uint32_t level;                                   /* global filter level */
+    rt_uint32_t tag_level[UTEST_OUT_FILTER_TAGS_NUM];    /* level filter of every tag of the test */
+    char tag[ULOG_FILTER_TAG_MAX_LEN + 1];               /* global filter tag */
+    char keyword[ULOG_FILTER_KW_MAX_LEN + 1];            /* global filter keyword */
 };
 #endif /* ULOG_USING_FILTER */
 
@@ -871,12 +881,36 @@ static void ulog_output_hex_test(void)
 }
 
 #ifdef ULOG_USING_FILTER
+/*
+ * Save the filter settings used before the test, and reset the filters to the baseline of the test:
+ * every log line of the test passes them, so a filter set by the earlier log sources can not drop a log
+ * line the test expects.
+ */
+static void utest_out_filter_baseline_set(void)
+{
+    rt_size_t i;
+
+    ulog_global_filter_lvl_set(LOG_FILTER_LVL_ALL);
+    ulog_global_filter_tag_set("");
+    ulog_global_filter_kw_set("");
+    for (i = 0; i < UTEST_OUT_FILTER_TAGS_NUM; i++)
+    {
+        ulog_tag_lvl_filter_set(utest_out_filter_tags[i], LOG_FILTER_LVL_ALL);
+    }
+}
+
 /* Restore the filter settings used before the test. */
 static void utest_out_filter_restore(void)
 {
+    rt_size_t i;
+
     ulog_global_filter_lvl_set(utest_filter_saved.level);
+    ulog_global_filter_tag_set(utest_filter_saved.tag);
     ulog_global_filter_kw_set(utest_filter_saved.keyword);
-    ulog_tag_lvl_filter_set(UTEST_OUT_FILTER_TAG, utest_filter_saved.tag_level);
+    for (i = 0; i < UTEST_OUT_FILTER_TAGS_NUM; i++)
+    {
+        ulog_tag_lvl_filter_set(utest_out_filter_tags[i], utest_filter_saved.tag_level[i]);
+    }
 }
 
 /* Verify the global level filter drops the log lines above the level, whoever outputs them. */
@@ -886,20 +920,20 @@ static void utest_out_filter_level(void)
 
     utest_out_clear();
 
-    /* the filter is restored before the assertions, so the report of a failed assertion is not dropped */
+    /* the filter is reset before the assertions, so the report of a failed assertion is not dropped */
     ulog_global_filter_lvl_set(LOG_LVL_WARNING);
     ulog_output(LOG_LVL_INFO, UTEST_OUT_TAG, RT_TRUE, "dropped info");
     ulog_output(LOG_LVL_DBG, UTEST_OUT_TAG, RT_TRUE, "dropped debug");
     ulog_output_ctx(LOG_LVL_INFO, UTEST_OUT_TAG, "a.c", "dropped_func", 1, RT_TRUE, "dropped ctx info");
     ulog_hexdump(UTEST_OUT_TAG, 8, utest_out_hex_data, sizeof(utest_out_hex_data));
-    ulog_global_filter_lvl_set(utest_filter_saved.level);
+    ulog_global_filter_lvl_set(LOG_FILTER_LVL_ALL);
     uassert_int_equal(utest_out_calls_get(), 0);
 
     /* the levels not above it are kept */
     ulog_global_filter_lvl_set(LOG_LVL_WARNING);
     ulog_output(LOG_LVL_ERROR, UTEST_OUT_TAG, RT_TRUE, "kept error");
     ulog_output(LOG_LVL_WARNING, UTEST_OUT_TAG, RT_TRUE, "kept warning");
-    ulog_global_filter_lvl_set(utest_filter_saved.level);
+    ulog_global_filter_lvl_set(LOG_FILTER_LVL_ALL);
 
     uassert_int_equal(utest_out_calls_get(), 2);
     if (utest_out_line_get(&line, 1) != RT_FALSE)
@@ -924,14 +958,14 @@ static void utest_out_filter_tag_level(void)
     uassert_int_equal(ulog_tag_lvl_filter_set(UTEST_OUT_FILTER_TAG, LOG_LVL_ERROR), RT_EOK);
     ulog_output(LOG_LVL_WARNING, UTEST_OUT_FILTER_TAG, RT_TRUE, "dropped warning by tag level");
     ulog_output(LOG_LVL_INFO, UTEST_OUT_FILTER_TAG, RT_TRUE, "dropped info by tag level");
-    ulog_tag_lvl_filter_set(UTEST_OUT_FILTER_TAG, utest_filter_saved.tag_level);
+    ulog_tag_lvl_filter_set(UTEST_OUT_FILTER_TAG, LOG_FILTER_LVL_ALL);
     uassert_int_equal(utest_out_calls_get(), 0);
 
     /* the log lines of the tag at the level, and those of the other tags, are kept */
     uassert_int_equal(ulog_tag_lvl_filter_set(UTEST_OUT_FILTER_TAG, LOG_LVL_ERROR), RT_EOK);
     ulog_output(LOG_LVL_ERROR, UTEST_OUT_FILTER_TAG, RT_TRUE, "kept error by tag level");
     ulog_output(LOG_LVL_WARNING, UTEST_OUT_TAG, RT_TRUE, "kept warning of the other tag");
-    ulog_tag_lvl_filter_set(UTEST_OUT_FILTER_TAG, utest_filter_saved.tag_level);
+    ulog_tag_lvl_filter_set(UTEST_OUT_FILTER_TAG, LOG_FILTER_LVL_ALL);
 
     uassert_int_equal(utest_out_calls_get(), 2);
     if (utest_out_line_get(&line, 1) != RT_FALSE)
@@ -961,7 +995,7 @@ static void utest_out_filter_keyword(void)
     ulog_output(LOG_LVL_INFO, UTEST_OUT_TAG, RT_TRUE, "has the " UTEST_OUT_KEYWORD " inside");
     ulog_output_ctx(LOG_LVL_INFO, UTEST_OUT_TAG, "a.c", "kw_func", 1, RT_TRUE,
                     "ctx has the " UTEST_OUT_KEYWORD " inside");
-    ulog_global_filter_kw_set(utest_filter_saved.keyword);
+    ulog_global_filter_kw_set("");
 
     uassert_int_equal(utest_out_calls_get(), 2);
     if (utest_out_line_get(&line, 1) != RT_FALSE)
@@ -987,6 +1021,10 @@ static void ulog_output_filter_test(void)
 
 static rt_err_t utest_tc_init(void)
 {
+#ifdef ULOG_USING_FILTER
+    rt_size_t i;
+#endif /* ULOG_USING_FILTER */
+
     utest_out_clear();
     rt_memset(&utest_backend, 0, sizeof(utest_backend));
     utest_backend.output = utest_out_backend_output;
@@ -995,9 +1033,15 @@ static rt_err_t utest_tc_init(void)
 #ifdef ULOG_USING_FILTER
     /* the filter settings are restored when the test is done */
     utest_filter_saved.level = ulog_global_filter_lvl_get();
-    utest_filter_saved.tag_level = ulog_tag_lvl_filter_get(UTEST_OUT_FILTER_TAG);
+    rt_strncpy(utest_filter_saved.tag, ulog_global_filter_tag_get(), sizeof(utest_filter_saved.tag) - 1);
+    utest_filter_saved.tag[sizeof(utest_filter_saved.tag) - 1] = '\0';
     rt_strncpy(utest_filter_saved.keyword, ulog_global_filter_kw_get(), sizeof(utest_filter_saved.keyword) - 1);
     utest_filter_saved.keyword[sizeof(utest_filter_saved.keyword) - 1] = '\0';
+    for (i = 0; i < UTEST_OUT_FILTER_TAGS_NUM; i++)
+    {
+        utest_filter_saved.tag_level[i] = ulog_tag_lvl_filter_get(utest_out_filter_tags[i]);
+    }
+    utest_out_filter_baseline_set();
 #endif /* ULOG_USING_FILTER */
 
 #ifdef ULOG_USING_ASYNC_OUTPUT
