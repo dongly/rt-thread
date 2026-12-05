@@ -69,7 +69,7 @@
 #define UTEST_ULOG_ISR_WARMUP_MS    200 /**< millisecond limit of the wait for the timer calls */
 
 /* the kernel console can be redirected to a device of the test on this configuration */
-#if defined(RT_USING_DEVICE) && defined(RT_USING_CONSOLE) && defined(RT_USING_DEVICE_OPS)
+#if defined(ULOG_BACKEND_USING_CONSOLE) && defined(RT_USING_DEVICE) && defined(RT_USING_CONSOLE) && defined(RT_USING_DEVICE_OPS)
 #define UTEST_ULOG_CONSOLE_HOOK
 #define UTEST_ULOG_CONSOLE_NAME "utest_cs" /**< name of the console device of the test */
 #endif
@@ -294,10 +294,8 @@ static void utest_console_redirect(void)
 /* Verify every log line output in interrupt context went to the console. */
 static void utest_console_verify(const struct utest_ulog_stat *stat)
 {
-    if (utest_console_redirected == RT_TRUE)
-    {
-        uassert_true(stat->console_isr_hits >= stat->calls);
-    }
+    uassert_true(utest_console_redirected == RT_TRUE);
+    uassert_true(stat->console_isr_hits >= stat->calls);
 }
 #else
 /* The kernel console can not be redirected on this configuration, its writes are not verified. */
@@ -312,6 +310,7 @@ static void utest_console_redirect(void)
 static void utest_console_verify(const struct utest_ulog_stat *stat)
 {
     RT_UNUSED(stat);
+    rt_kprintf("Skipped ulog ISR console check: console backend and device ops are required.\n");
 }
 #endif /* UTEST_ULOG_CONSOLE_HOOK */
 
@@ -358,7 +357,7 @@ static void utest_backend_output(struct ulog_backend *backend, rt_uint32_t level
     if (utest_nested_state == UTEST_ULOG_NESTED_ARMED)
     {
         utest_nested_state = UTEST_ULOG_NESTED_RUNNING;
-        ulog_output(LOG_LVL_ERROR, UTEST_ULOG_THREAD_TAG, RT_TRUE, "%s", UTEST_ULOG_NESTED_BODY);
+        ulog_output(LOG_LVL_ERROR, UTEST_ULOG_THREAD_TAG, RT_TRUE, UTEST_ULOG_NESTED_BODY);
         utest_nested_state = UTEST_ULOG_NESTED_IDLE;
     }
     else if (utest_nested_state == UTEST_ULOG_NESTED_RUNNING)
@@ -389,7 +388,7 @@ static void utest_ulog_timeout(void *parameter)
 }
 
 /* Run the hard timer and output log lines from the thread while the timer is running. */
-static void ulog_isr_run(struct utest_ulog_stat *stat)
+static void ulog_isr_run(struct utest_ulog_stat *stat, rt_bool_t async)
 {
     rt_timer_t timer;
     rt_tick_t tick;
@@ -429,13 +428,18 @@ static void ulog_isr_run(struct utest_ulog_stat *stat)
         ulog_output(LOG_LVL_WARNING, UTEST_ULOG_THREAD_TAG, RT_TRUE, "%s", UTEST_ULOG_THREAD_BODY);
 #ifdef ULOG_USING_ASYNC_OUTPUT
         /* wait until the line is output by the asynchronous thread, so the queue can not overflow */
-        tick = rt_tick_get();
-        do
+        if (async)
         {
-            rt_thread_mdelay(1);
-            utest_stat_get(stat);
-        } while ((stat->thread_total < i + 1) &&
-                 ((rt_tick_get() - tick) < rt_tick_from_millisecond(UTEST_ULOG_LINE_WAIT_MS)));
+            tick = rt_tick_get();
+            do
+            {
+                rt_thread_mdelay(1);
+                utest_stat_get(stat);
+            } while ((stat->thread_total < i + 1) &&
+                     ((rt_tick_get() - tick) < rt_tick_from_millisecond(UTEST_ULOG_LINE_WAIT_MS)));
+        }
+#else
+        RT_UNUSED(async);
 #endif
     }
 
@@ -495,12 +499,10 @@ static void ulog_isr_output_test(void)
 {
     struct utest_ulog_stat stat;
 
-    ulog_isr_run(&stat);
+    ulog_isr_run(&stat, RT_FALSE);
     ulog_isr_verify(&stat);
     utest_console_verify(&stat);
-#ifndef ULOG_USING_ASYNC_OUTPUT
     uassert_int_equal(stat.isr_total, 0);
-#endif
 }
 
 #ifdef ULOG_USING_ASYNC_OUTPUT
@@ -512,7 +514,7 @@ static void ulog_isr_async_test(void)
     rt_uint32_t i;
 
     ulog_async_output_enabled(RT_TRUE);
-    ulog_isr_run(&stat);
+    ulog_isr_run(&stat, RT_TRUE);
 
     /* the asynchronous thread outputs the queued log lines */
     for (i = 0; (i < UTEST_ULOG_DRAIN_ROUNDS) && (stat.thread_total < UTEST_ULOG_THREAD_LINES); i++)
