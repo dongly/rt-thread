@@ -98,6 +98,8 @@ static struct ulog_backend utest_backend;
 static struct utest_ulog_stat utest_stat;
 static RT_DEFINE_SPINLOCK(utest_stat_lock);
 static volatile rt_uint32_t utest_nested_state;
+static rt_bool_t utest_wait_for_isr;
+static rt_bool_t utest_isr_overlapped;
 static rt_bool_t utest_backend_registered;
 static ulog_backend_t utest_console_backend;
 static ulog_backend_filter_t utest_console_filter_old;
@@ -348,6 +350,23 @@ static void utest_backend_output(struct ulog_backend *backend, rt_uint32_t level
     rt_base_t irq_level;
     rt_size_t copy_len;
 
+    /* Keep one synchronous output active until the hard timer fires. */
+    if (utest_wait_for_isr && tag != RT_NULL && rt_strcmp(tag, UTEST_ULOG_THREAD_TAG) == 0)
+    {
+        struct utest_ulog_stat before, after;
+        rt_tick_t start = rt_tick_get();
+
+        utest_wait_for_isr = RT_FALSE;
+        utest_stat_get(&before);
+        do
+        {
+            rt_thread_mdelay(1);
+            utest_stat_get(&after);
+        } while (after.calls == before.calls &&
+                 rt_tick_get() - start < rt_tick_from_millisecond(UTEST_ULOG_ISR_WARMUP_MS));
+        utest_isr_overlapped = after.calls != before.calls;
+    }
+
     /* the log line is not terminated */
     copy_len = (len < sizeof(text) - 1) ? len : (sizeof(text) - 1);
     rt_memcpy(text, log, copy_len);
@@ -423,6 +442,8 @@ static void ulog_isr_run(struct utest_ulog_stat *stat, rt_bool_t async)
     } while ((stat->calls < UTEST_ULOG_ISR_WARMUP_CALLS) &&
              ((rt_tick_get() - tick) < rt_tick_from_millisecond(UTEST_ULOG_ISR_WARMUP_MS)));
 
+    utest_wait_for_isr = !async;
+    utest_isr_overlapped = RT_FALSE;
     for (i = 0; i < UTEST_ULOG_THREAD_LINES; i++)
     {
         ulog_output(LOG_LVL_WARNING, UTEST_ULOG_THREAD_TAG, RT_TRUE, "%s", UTEST_ULOG_THREAD_BODY);
@@ -443,6 +464,7 @@ static void ulog_isr_run(struct utest_ulog_stat *stat, rt_bool_t async)
 #endif
     }
 
+    utest_wait_for_isr = RT_FALSE;
     rt_timer_stop(timer);
     rt_timer_delete(timer);
 
@@ -500,6 +522,7 @@ static void ulog_isr_output_test(void)
     struct utest_ulog_stat stat;
 
     ulog_isr_run(&stat, RT_FALSE);
+    uassert_true(utest_isr_overlapped);
     ulog_isr_verify(&stat);
     utest_console_verify(&stat);
     uassert_int_equal(stat.isr_total, 0);
