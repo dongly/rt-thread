@@ -55,7 +55,7 @@
 #define UTEST_OUT_NESTED_TAG   "ulog_nst"        /**< tag of the nested log line */
 #define UTEST_OUT_FILTER_TAG   "ulog_ftr"        /**< tag whose level filter is set by the filter test */
 #define UTEST_OUT_NO_MATCH_TAG "no_such_tag"     /**< global filter tag which is not part of any tag of the test */
-#define UTEST_OUT_MATCH_TAG    "log_o"          /**< global filter tag which is part of the tag of the test */
+#define UTEST_OUT_MATCH_TAG    "log_o"           /**< global filter tag which is part of the tag of the test */
 #define UTEST_OUT_KEYWORD      "kwmark"          /**< keyword of the keyword filter */
 #define UTEST_OUT_NESTED_BODY  "nested line END" /**< text of the nested log line */
 
@@ -153,8 +153,7 @@ struct utest_out_line
 
 #ifdef ULOG_USING_FILTER
 /* the tags whose level filters are reset while the test runs */
-static const char * const utest_out_filter_tags[] =
-{
+static const char * const utest_out_filter_tags[] = {
     UTEST_OUT_TAG,
     UTEST_OUT_NESTED_TAG,
     UTEST_OUT_FILTER_TAG,
@@ -164,10 +163,10 @@ static const char * const utest_out_filter_tags[] =
 /* the filter settings used before the test, they are restored when the test is done */
 struct utest_out_filter
 {
-    rt_uint32_t level;                                   /* global filter level */
-    rt_uint32_t tag_level[UTEST_OUT_FILTER_TAGS_NUM];    /* level filter of every tag of the test */
-    char tag[ULOG_FILTER_TAG_MAX_LEN + 1];               /* global filter tag */
-    char keyword[ULOG_FILTER_KW_MAX_LEN + 1];            /* global filter keyword */
+    rt_uint32_t level;                                /* global filter level */
+    rt_uint32_t tag_level[UTEST_OUT_FILTER_TAGS_NUM]; /* level filter of every tag of the test */
+    char tag[ULOG_FILTER_TAG_MAX_LEN + 1];            /* global filter tag */
+    char keyword[ULOG_FILTER_KW_MAX_LEN + 1];         /* global filter keyword */
 };
 #endif /* ULOG_USING_FILTER */
 

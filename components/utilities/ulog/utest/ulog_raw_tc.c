@@ -254,7 +254,6 @@ static void ulog_raw_format_test(void)
     uassert_int_equal(stat.calls, 3);
     uassert_int_equal(stat.matched, 3);
     uassert_int_equal(stat.unflagged, 0);
-
 }
 
 static void ulog_raw_long_test(void)
