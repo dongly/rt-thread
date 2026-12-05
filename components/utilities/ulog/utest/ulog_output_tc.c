@@ -44,12 +44,14 @@
  */
 
 #include <rtthread.h>
+#define LOG_TAG "ulog_o"
+#define LOG_LVL LOG_LVL_DBG
 #include <ulog.h>
 #include "utest.h"
 
 #define UTEST_OUT_BACKEND_NAME "utest_out"       /**< name of the test backend */
 #define UTEST_OUT_TAG_PREFIX   "ulog_"           /**< every tag of the log lines of the test starts with it */
-#define UTEST_OUT_TAG          "ulog_o"        /**< tag of the log lines of the test */
+#define UTEST_OUT_TAG          LOG_TAG           /**< tag of the log lines of the test */
 #define UTEST_OUT_NESTED_TAG   "ulog_nst"        /**< tag of the nested log line */
 #define UTEST_OUT_FILTER_TAG   "ulog_ftr"        /**< tag whose level filter is set by the filter test */
 #define UTEST_OUT_NO_MATCH_TAG "no_such_tag"     /**< global filter tag which is not part of any tag of the test */
@@ -748,6 +750,142 @@ static void ulog_output_ctx_test(void)
     uassert_null(rt_strstr(ctx_line.log, "/dir0"));
 }
 
+static void ulog_output_ctx_edge_test(void)
+{
+    static struct utest_out_line line;
+    const char *text;
+    rt_size_t prefix_len;
+    static const char nul_body[] = "a\0b" ULOG_NEWLINE_SIGN;
+
+    utest_out_clear();
+    ulog_output_ctx(LOG_LVL_WARNING, UTEST_OUT_TAG, "C:\\dir\\a.c", UTEST_OUT_CTX_FUNC, UTEST_OUT_CTX_LINE,
+                    RT_FALSE, "%s", "");
+    if (utest_out_line_take(&line, LOG_LVL_WARNING, UTEST_OUT_TAG))
+    {
+        utest_out_ctx_text_verify(&line, UTEST_OUT_CTX_FILE, "");
+    }
+
+    ulog_output_ctx(LOG_LVL_WARNING, UTEST_OUT_TAG, UTEST_OUT_CTX_FILE, UTEST_OUT_CTX_FUNC, UTEST_OUT_CTX_LINE,
+                    RT_TRUE, "a%cb", '\0');
+    uassert_int_equal(utest_out_calls_get(), 2);
+    if (utest_out_line_take(&line, LOG_LVL_WARNING, UTEST_OUT_TAG))
+    {
+        text = utest_out_text_find(&line);
+        uassert_not_null(text);
+        if (text != RT_NULL)
+        {
+            prefix_len = utest_out_ctx_prefix_verify(&line, text, UTEST_OUT_CTX_FILE);
+            uassert_int_equal(line.len, (text - line.log) + prefix_len + sizeof(nul_body) - 1);
+            if ((rt_size_t)(text - line.log) + prefix_len + sizeof(nul_body) - 1 <= ULOG_LINE_BUF_SIZE)
+            {
+                uassert_buf_equal(text + prefix_len, nul_body, sizeof(nul_body) - 1);
+            }
+        }
+    }
+
+    /* The long string is a single basename; leave the line and function intact. */
+    ulog_output_ctx(LOG_LVL_WARNING, UTEST_OUT_TAG, utest_out_long_text, UTEST_OUT_CTX_FUNC, UTEST_OUT_CTX_LINE,
+                    RT_TRUE, "body");
+    if (utest_out_line_take(&line, LOG_LVL_WARNING, UTEST_OUT_TAG))
+    {
+        utest_out_ctx_text_verify(&line, utest_out_long_text, "body" ULOG_NEWLINE_SIGN);
+    }
+
+    ulog_output_ctx(LOG_LVL_WARNING, UTEST_OUT_TAG, UTEST_OUT_CTX_FILE, utest_out_long_text, UTEST_OUT_CTX_LINE,
+                    RT_TRUE, "body");
+    uassert_int_equal(utest_out_calls_get(), 4);
+    if (utest_out_line_take(&line, LOG_LVL_WARNING, UTEST_OUT_TAG))
+    {
+        utest_out_text_verify(&line, "[:" UTEST_OUT_STR(UTEST_OUT_CTX_LINE) "] body" ULOG_NEWLINE_SIGN);
+    }
+}
+
+#if ULOG_OUTPUT_LVL >= LOG_LVL_ERROR
+static void utest_out_macro_verify(rt_uint32_t level, int source_line)
+{
+    static struct utest_out_line line;
+    char expected[64];
+    rt_size_t len = 0;
+
+    if (!utest_out_line_take(&line, level, LOG_TAG))
+    {
+        return;
+    }
+
+#if defined(ULOG_USING_OUTPUT_FILE) || defined(ULOG_USING_OUTPUT_FUNC) || defined(ULOG_USING_OUTPUT_LINE)
+    expected[len++] = '[';
+#ifdef ULOG_USING_OUTPUT_FILE
+    {
+        const char *text = utest_out_text_find(&line);
+        const char basename[] = "ulog_output_tc.c";
+        rt_size_t room;
+        rt_size_t reserved = 5;
+        rt_size_t count;
+
+        if (text == RT_NULL)
+        {
+            return;
+        }
+#ifdef ULOG_USING_OUTPUT_FUNC
+        reserved += sizeof("macros") - 1 + 4;
+#endif
+#ifdef ULOG_USING_OUTPUT_LINE
+        reserved += 12;
+#endif
+        room = utest_out_ctx_room(text - line.log);
+        count = room > reserved ? room - reserved : 0;
+        if (count > sizeof(basename) - 1)
+        {
+            count = sizeof(basename) - 1;
+        }
+        rt_memcpy(expected + len, basename, count);
+        len += count;
+    }
+#endif
+#ifdef ULOG_USING_OUTPUT_LINE
+    len += rt_snprintf(expected + len, sizeof(expected) - len, ":%d", source_line);
+#endif
+#ifdef ULOG_USING_OUTPUT_FUNC
+    len += rt_snprintf(expected + len, sizeof(expected) - len, " macros()");
+#endif
+    expected[len++] = ']';
+    expected[len++] = ' ';
+#endif
+    RT_UNUSED(source_line);
+    rt_snprintf(expected + len, sizeof(expected) - len, "macro" ULOG_NEWLINE_SIGN);
+    utest_out_text_verify(&line, expected);
+}
+
+static void macros(void)
+{
+    int line;
+
+    utest_out_clear();
+    line = __LINE__ + 1;
+    LOG_E("macro");
+    uassert_int_equal(utest_out_calls_get(), 1);
+    utest_out_macro_verify(LOG_LVL_ERROR, line);
+#if ULOG_OUTPUT_LVL >= LOG_LVL_WARNING
+    line = __LINE__ + 1;
+    LOG_W("macro");
+    uassert_int_equal(utest_out_calls_get(), 2);
+    utest_out_macro_verify(LOG_LVL_WARNING, line);
+#endif
+#if ULOG_OUTPUT_LVL >= LOG_LVL_INFO
+    line = __LINE__ + 1;
+    LOG_I("macro");
+    uassert_int_equal(utest_out_calls_get(), 3);
+    utest_out_macro_verify(LOG_LVL_INFO, line);
+#endif
+#if ULOG_OUTPUT_LVL >= LOG_LVL_DBG
+    line = __LINE__ + 1;
+    LOG_D("macro");
+    uassert_int_equal(utest_out_calls_get(), 4);
+    utest_out_macro_verify(LOG_LVL_DBG, line);
+#endif
+}
+#endif /* ULOG_OUTPUT_LVL >= LOG_LVL_ERROR */
+
 /*
  * Output a text with ulog_output_ctx() without any context and with ulog_output(),
  * verify the two log lines are the same.
@@ -1276,6 +1414,10 @@ static void testcase(void)
     UTEST_UNIT_RUN(ulog_output_plain_test);
     UTEST_UNIT_RUN(ulog_output_levels_test);
     UTEST_UNIT_RUN(ulog_output_ctx_test);
+    UTEST_UNIT_RUN(ulog_output_ctx_edge_test);
+#if ULOG_OUTPUT_LVL >= LOG_LVL_ERROR
+    UTEST_UNIT_RUN(macros);
+#endif
     UTEST_UNIT_RUN(ulog_output_no_ctx_test);
     UTEST_UNIT_RUN(ulog_output_long_test);
     UTEST_UNIT_RUN(ulog_output_nul_test);
