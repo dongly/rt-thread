@@ -450,14 +450,9 @@ static rt_err_t utest_tc_init(void)
         utest_hex_long_buf[i] = (rt_uint8_t)i;
     }
 
-#ifdef ULOG_USING_ASYNC_OUTPUT
-    /* the dumped lines are output synchronously, so they are received before they are checked */
-    ulog_async_output_enabled(RT_FALSE);
-#endif
-
     if (ulog_backend_register(&utest_backend, UTEST_ULOG_BACKEND_NAME, RT_FALSE) != RT_EOK)
     {
-#ifdef ULOG_USING_ASYNC_OUTPUT
+#if defined(ULOG_USING_ASYNC_OUTPUT) && defined(RT_USING_CI_ACTION)
         /* the framework does not call the cleanup when the initialization fails */
         ulog_async_output_enabled(RT_TRUE);
 #endif
@@ -478,6 +473,10 @@ static rt_err_t utest_tc_init(void)
 
 static rt_err_t utest_tc_cleanup(void)
 {
+#if defined(ULOG_USING_ASYNC_OUTPUT) && !defined(RT_USING_CI_ACTION)
+    return RT_EOK;
+#endif
+
     if (utest_console_backend != RT_NULL)
     {
         ulog_backend_set_filter(utest_console_backend, utest_console_filter_old);
@@ -490,8 +489,8 @@ static rt_err_t utest_tc_cleanup(void)
         utest_backend_registered = RT_FALSE;
     }
 
-#ifdef ULOG_USING_ASYNC_OUTPUT
-    /* ulog offers no interface to query the setting, so its default value is restored */
+#if defined(ULOG_USING_ASYNC_OUTPUT) && defined(RT_USING_CI_ACTION)
+    /* CI runs with the startup async setting. */
     ulog_async_output_enabled(RT_TRUE);
 #endif
 
@@ -500,6 +499,12 @@ static rt_err_t utest_tc_cleanup(void)
 
 static void testcase(void)
 {
+#if defined(ULOG_USING_ASYNC_OUTPUT) && !defined(RT_USING_CI_ACTION)
+    /* The public API cannot save and restore the current async setting. */
+    rt_kprintf("Skipped ulog utest: synchronous capture requires CI with a known async setting.\n");
+    return;
+#endif
+
 #ifdef RT_UTEST_ULOG_HEX_DUMP_ZERO_WIDTH
     UTEST_UNIT_RUN(ulog_hexdump_zero_width_test);
 #endif

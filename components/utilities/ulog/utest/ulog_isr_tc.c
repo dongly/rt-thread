@@ -535,8 +535,10 @@ static void ulog_isr_async_test(void)
         }
     }
 
-    /* the queued log lines are not output anymore once asynchronous output is disabled */
+    /* Consume any final queued records before pausing async output. */
+    ulog_flush();
     ulog_async_output_enabled(RT_FALSE);
+    utest_stat_get(&stat);
 
     ulog_isr_verify(&stat);
 
@@ -549,19 +551,24 @@ static void ulog_isr_async_test(void)
 
 static rt_err_t utest_tc_init(void)
 {
+#if defined(ULOG_USING_ASYNC_OUTPUT) && !defined(RT_USING_CI_ACTION)
+    return RT_EOK;
+#endif
+
+#if defined(ULOG_USING_ASYNC_OUTPUT) && defined(RT_USING_CI_ACTION)
+    /* Flush while async is enabled; disabling it also stops queue consumption. */
+    ulog_flush();
+    ulog_async_output_enabled(RT_FALSE);
+#endif
+
     utest_stat_clear();
     rt_memset(&utest_backend, 0, sizeof(utest_backend));
     utest_backend.output = utest_backend_output;
     utest_backend_registered = RT_FALSE;
 
-#ifdef ULOG_USING_ASYNC_OUTPUT
-    /* the log lines are output synchronously until the asynchronous test starts */
-    ulog_async_output_enabled(RT_FALSE);
-#endif
-
     if (ulog_backend_register(&utest_backend, UTEST_ULOG_BACKEND_NAME, RT_FALSE) != RT_EOK)
     {
-#ifdef ULOG_USING_ASYNC_OUTPUT
+#if defined(ULOG_USING_ASYNC_OUTPUT) && defined(RT_USING_CI_ACTION)
         /* the framework does not call the cleanup when the initialization fails */
         ulog_async_output_enabled(RT_TRUE);
 #endif
@@ -585,6 +592,10 @@ static rt_err_t utest_tc_init(void)
 
 static rt_err_t utest_tc_cleanup(void)
 {
+#if defined(ULOG_USING_ASYNC_OUTPUT) && !defined(RT_USING_CI_ACTION)
+    return RT_EOK;
+#endif
+
     /* the kernel console is given back before anything else is reported */
     utest_console_restore();
 
@@ -600,8 +611,8 @@ static rt_err_t utest_tc_cleanup(void)
         utest_console_backend = RT_NULL;
     }
 
-#ifdef ULOG_USING_ASYNC_OUTPUT
-    /* ulog offers no interface to query the setting, so its default value is restored */
+#if defined(ULOG_USING_ASYNC_OUTPUT) && defined(RT_USING_CI_ACTION)
+    /* CI runs with the startup async setting. */
     ulog_async_output_enabled(RT_TRUE);
 #endif
 
@@ -610,6 +621,12 @@ static rt_err_t utest_tc_cleanup(void)
 
 static void testcase(void)
 {
+#if defined(ULOG_USING_ASYNC_OUTPUT) && !defined(RT_USING_CI_ACTION)
+    /* The public API cannot save and restore the current async setting. */
+    rt_kprintf("Skipped ulog utest: synchronous capture requires CI with a known async setting.\n");
+    return;
+#endif
+
     UTEST_UNIT_RUN(ulog_output_test);
     UTEST_UNIT_RUN(ulog_recursive_test);
     UTEST_UNIT_RUN(ulog_isr_output_test);

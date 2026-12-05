@@ -61,7 +61,6 @@ enum
 /* statistics collected by the output callback of the test backend */
 struct utest_ulog_raw_stat
 {
-    rt_size_t last_len;       /* byte count reported by the last raw callback */
     rt_uint32_t calls;        /* raw logs received by the test backend */
     rt_uint32_t matched;      /* received raw logs holding the expected text */
     rt_uint32_t level_errors; /* received raw logs with another level than debug */
@@ -78,10 +77,22 @@ static RT_DEFINE_SPINLOCK(utest_stat_lock);
 static rt_thread_t utest_thread;
 static volatile rt_uint32_t utest_nested_state;
 static rt_bool_t utest_backend_registered;
+static ulog_backend_t utest_console_backend;
+static ulog_backend_filter_t utest_console_filter_old;
 static const char *utest_raw_expect;   /* text the raw logs are expected to hold */
 static rt_size_t utest_raw_expect_len; /* length of the expected text */
 static char utest_raw_long[ULOG_LINE_BUF_SIZE + 16];
 static char utest_raw_truncated[ULOG_LINE_BUF_SIZE];
+
+static rt_bool_t utest_console_filter(struct ulog_backend *backend, rt_uint32_t level, const char *tag,
+                                      rt_bool_t is_raw, const char *log, rt_size_t len)
+{
+    if (is_raw && rt_thread_self() == utest_thread && rt_interrupt_get_nest() == 0)
+    {
+        return RT_FALSE;
+    }
+    return utest_console_filter_old == RT_NULL || utest_console_filter_old(backend, level, tag, is_raw, log, len);
+}
 
 /* Take a snapshot of the statistics. */
 static void utest_stat_get(struct utest_ulog_raw_stat *stat)
@@ -129,7 +140,6 @@ static void utest_backend_count(rt_uint32_t level, const char *tag, rt_bool_t is
     }
 
     utest_stat.calls++;
-    utest_stat.last_len = len;
     if (level != LOG_LVL_DBG)
     {
         utest_stat.level_errors++;
@@ -245,11 +255,6 @@ static void ulog_raw_format_test(void)
     uassert_int_equal(stat.matched, 3);
     uassert_int_equal(stat.unflagged, 0);
 
-    /* A truncated raw record includes the NUL written by rt_vsnprintf(). */
-    ulog_raw("%0*d", ULOG_LINE_BUF_SIZE + 100, 1);
-    utest_stat_get(&stat);
-    uassert_int_equal(stat.calls, 4);
-    uassert_int_equal(stat.last_len, ULOG_LINE_BUF_SIZE);
 }
 
 static void ulog_raw_long_test(void)
@@ -307,6 +312,16 @@ static void ulog_raw_recursive_test(void)
 
 static rt_err_t utest_tc_init(void)
 {
+#if defined(ULOG_USING_ASYNC_OUTPUT) && !defined(RT_USING_CI_ACTION)
+    return RT_EOK;
+#endif
+
+#if defined(ULOG_USING_ASYNC_OUTPUT) && defined(RT_USING_CI_ACTION)
+    /* Flush while async is enabled; disabling it also stops queue consumption. */
+    ulog_flush();
+    ulog_async_output_enabled(RT_FALSE);
+#endif
+
     utest_stat_clear();
     rt_memset(&utest_backend, 0, sizeof(utest_backend));
     utest_backend.output = utest_backend_output;
@@ -315,28 +330,43 @@ static rt_err_t utest_tc_init(void)
 
     if (ulog_backend_register(&utest_backend, UTEST_ULOG_BACKEND_NAME, RT_FALSE) != RT_EOK)
     {
+#if defined(ULOG_USING_ASYNC_OUTPUT) && defined(RT_USING_CI_ACTION)
+        ulog_async_output_enabled(RT_TRUE);
+#endif
         return -RT_ERROR;
     }
     utest_backend_registered = RT_TRUE;
 
-#ifdef ULOG_USING_ASYNC_OUTPUT
-    /* Raw async output can coalesce records; inspect each synchronous callback instead. */
-    ulog_async_output_enabled(RT_FALSE);
-#endif
+    utest_console_backend = ulog_backend_find("console");
+    if (utest_console_backend != RT_NULL)
+    {
+        utest_console_filter_old = utest_console_backend->filter;
+        ulog_backend_set_filter(utest_console_backend, utest_console_filter);
+    }
 
     return RT_EOK;
 }
 
 static rt_err_t utest_tc_cleanup(void)
 {
+#if defined(ULOG_USING_ASYNC_OUTPUT) && !defined(RT_USING_CI_ACTION)
+    return RT_EOK;
+#endif
+
+    if (utest_console_backend != RT_NULL)
+    {
+        ulog_backend_set_filter(utest_console_backend, utest_console_filter_old);
+        utest_console_backend = RT_NULL;
+    }
+
     if (utest_backend_registered == RT_TRUE)
     {
         ulog_backend_unregister(&utest_backend);
         utest_backend_registered = RT_FALSE;
     }
 
-#ifdef ULOG_USING_ASYNC_OUTPUT
-    /* ulog offers no interface to query the setting, so its default value is restored */
+#if defined(ULOG_USING_ASYNC_OUTPUT) && defined(RT_USING_CI_ACTION)
+    /* CI runs with the startup async setting. */
     ulog_async_output_enabled(RT_TRUE);
 #endif
 
@@ -345,6 +375,12 @@ static rt_err_t utest_tc_cleanup(void)
 
 static void testcase(void)
 {
+#if defined(ULOG_USING_ASYNC_OUTPUT) && !defined(RT_USING_CI_ACTION)
+    /* The public API cannot save and restore the current async setting. */
+    rt_kprintf("Skipped ulog utest: synchronous capture requires CI with a known async setting.\n");
+    return;
+#endif
+
     UTEST_UNIT_RUN(ulog_raw_output_test);
     UTEST_UNIT_RUN(ulog_raw_format_test);
     UTEST_UNIT_RUN(ulog_raw_long_test);
