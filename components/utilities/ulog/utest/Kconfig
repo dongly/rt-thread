@@ -1,0 +1,39 @@
+menu "Ulog Test"
+    config RT_UTEST_ULOG_ISR_LOG
+        bool "ISR Log Test"
+        depends on ULOG_USING_ISR_LOG
+        depends on !ULOG_USING_SYSLOG
+        depends on !ULOG_USING_ASYNC_OUTPUT || ULOG_ASYNC_OUTPUT_BY_THREAD
+        default n
+        help
+            Requires the ISR logging fixes for console and asynchronous output.
+
+    config RT_UTEST_ULOG_HEX_DUMP
+        bool "Hex Dump Test"
+        depends on RT_USING_ULOG
+        default n
+
+    config RT_UTEST_ULOG_HEX_DUMP_ZERO_WIDTH
+        bool "Check hexdump default width"
+        depends on RT_UTEST_ULOG_HEX_DUMP
+        default n
+        help
+            Requires the hexdump zero-width fix. Without it the test hangs.
+
+    config RT_UTEST_ULOG_RAW
+        bool "Raw Output Test"
+        depends on RT_USING_ULOG
+        default n
+
+    config RT_UTEST_ULOG_RAW_RECURSION
+        bool "Check nested raw output"
+        depends on RT_UTEST_ULOG_RAW
+        default n
+        help
+            Requires the raw recursion fix for calls from a formatted log callback.
+
+    config RT_UTEST_ULOG_OUTPUT
+        bool "Output Path Test"
+        depends on RT_USING_ULOG && !ULOG_USING_SYSLOG
+        default n
+endmenu
