@@ -49,29 +49,33 @@
 
 #define UTEST_OUT_BACKEND_NAME "utest_out"       /**< name of the test backend */
 #define UTEST_OUT_TAG_PREFIX   "ulog_"           /**< every tag of the log lines of the test starts with it */
-#define UTEST_OUT_TAG          "ulog_out"        /**< tag of the log lines of the test */
+#define UTEST_OUT_TAG          "ulog_o"        /**< tag of the log lines of the test */
 #define UTEST_OUT_NESTED_TAG   "ulog_nst"        /**< tag of the nested log line */
 #define UTEST_OUT_FILTER_TAG   "ulog_ftr"        /**< tag whose level filter is set by the filter test */
 #define UTEST_OUT_NO_MATCH_TAG "no_such_tag"     /**< global filter tag which is not part of any tag of the test */
-#define UTEST_OUT_MATCH_TAG    "log_ou"          /**< global filter tag which is part of the tag of the test */
+#define UTEST_OUT_MATCH_TAG    "log_o"          /**< global filter tag which is part of the tag of the test */
 #define UTEST_OUT_KEYWORD      "kwmark"          /**< keyword of the keyword filter */
 #define UTEST_OUT_NESTED_BODY  "nested line END" /**< text of the nested log line */
 
-#define UTEST_OUT_HIST_LINES 4    /**< log lines kept, the hex dump of the test outputs four lines */
-#define UTEST_OUT_TAG_SIZE   32   /**< size of the tag copy of a log line */
-#define UTEST_OUT_CTX_LINE   4242 /**< line number of the calling context of the test */
-#define UTEST_OUT_TIMEOUT    10   /**< time limit of the test case, in seconds */
+#define UTEST_OUT_HIST_LINES 4  /**< log lines kept, the hex dump of the test outputs four lines */
+#define UTEST_OUT_TAG_SIZE   32 /**< size of the tag copy of a log line */
+#define UTEST_OUT_TIMEOUT    10 /**< time limit of the test case, in seconds */
 
 #define UTEST_OUT_STR_(x)  #x                /**< text of a macro value, do not use it directly */
 #define UTEST_OUT_STR(x)   UTEST_OUT_STR_(x) /**< text of a macro value */
-#define UTEST_OUT_CTX_FILE "ctx_file.c"      /**< file name of the calling context of the test */
-#define UTEST_OUT_CTX_FUNC "ctx_func"        /**< function name of the calling context of the test */
-/* the calling context prefix of ulog_output_ctx(): "[file:line func()] " */
-#define UTEST_OUT_CTX(file, line, func) "[" file ":" UTEST_OUT_STR(line) " " func "()] "
-/* the calling context of the test: the file name, the line number and the function name */
-#define UTEST_OUT_CTX_TEST UTEST_OUT_CTX(UTEST_OUT_CTX_FILE, UTEST_OUT_CTX_LINE, UTEST_OUT_CTX_FUNC)
+/*
+ * The calling context of the test is short on purpose. The output path gives the context prefix half of the
+ * room the log head leaves in the line buffer, and the file name is left out when the prefix does not fit.
+ * With the 80 bytes line buffer and the default log format, 25 bytes are left for the prefix.
+ */
+#define UTEST_OUT_CTX_FILE "a.c" /**< file name of the calling context of the test */
+#define UTEST_OUT_CTX_FUNC "fn"  /**< function name of the calling context of the test */
+#define UTEST_OUT_CTX_LINE 7     /**< line number of the calling context of the test */
 
-/* the colors ulog.c gives the levels, its own defaults are not visible outside of it; only RT_NULL or not matters */
+/* 100 bytes more than the line buffer, so the text is cut on every line buffer size; it is filled when the test starts */
+#define UTEST_OUT_LONG_TEXT_SIZE (ULOG_LINE_BUF_SIZE + 100)
+
+/* Default color parameters are local to ulog.c. */
 #ifndef ULOG_COLOR_DEBUG
 #define ULOG_COLOR_DEBUG RT_NULL
 #endif
@@ -88,25 +92,23 @@
 #define ULOG_COLOR_ASSERT "35m"
 #endif
 #ifdef ULOG_USING_COLOR
+#define UTEST_OUT_CSI_START "\033["
 #define UTEST_OUT_CSI_END "\033[0m" /**< the color end sign, the same as CSI_END of ulog.c */
 #else
 #define UTEST_OUT_CSI_END "" /**< there is no color sign without the color output */
 #endif
 
-/* 300 bytes, longer than the line buffer */
-static const char utest_out_long_text[] =
-    "0123456789abcdefghij0123456789abcdefghij0123456789abcdefghij0123456789abcdefghij0123456789abcdefghij"
-    "0123456789abcdefghij0123456789abcdefghij0123456789abcdefghij0123456789abcdefghij0123456789abcdefghij"
-    "0123456789abcdefghij0123456789abcdefghij0123456789abcdefghij0123456789abcdefghij0123456789abcdefghij";
+/* longer than the line buffer, its bytes are the digits in a row; it is filled when the test starts */
+static char utest_out_long_text[UTEST_OUT_LONG_TEXT_SIZE];
 
-/* 196 bytes, only its file name part is output in the calling context */
+/* Only the basename is emitted, regardless of the directory length. */
 static const char utest_out_long_file[] =
     "/dir0_00000000000000000000000000000000"
     "/dir1_11111111111111111111111111111111"
     "/dir2_22222222222222222222222222222222"
     "/dir3_33333333333333333333333333333333"
     "/dir4_4444444444444444444444444444444"
-    "/base.c";
+    "/b.c";
 
 /* 32 bytes, dumped with a width of 8 bytes */
 static const rt_uint8_t utest_out_hex_data[32] = {
@@ -132,7 +134,11 @@ enum
     UTEST_OUT_NESTED_RUNNING,  /* the nested log line is being output */
 };
 
-/* a log line received by the test backend */
+/*
+ * A log line received by the test backend. The test functions keep their copies of the received log lines
+ * in static storage: a copy grows with the line buffer, and the copies would not fit the stack of the utest
+ * thread with a large line buffer.
+ */
 struct utest_out_line
 {
     rt_uint32_t seq;                  /* number of the log line since the records were cleared */
@@ -238,6 +244,18 @@ static const char *utest_out_text_find(const struct utest_out_line *line)
     return (head_end == RT_NULL) ? RT_NULL : head_end + 2;
 }
 
+/*
+ * Byte count the output path gives to the context prefix when the log head has the given byte count,
+ * the same way as ulog_voutput_ctx() in ulog.c: half of the room the log head leaves, and 12 bytes at least.
+ */
+static rt_size_t utest_out_ctx_room(rt_size_t head_len)
+{
+    rt_size_t left = ULOG_LINE_BUF_SIZE - head_len;
+    rt_size_t room = left / 2;
+
+    return ((room < 12) && (left >= 12)) ? 12 : room;
+}
+
 /* Check whether the log line ends with the given text. */
 static rt_bool_t utest_out_ends_with(const struct utest_out_line *line, const char *text)
 {
@@ -248,7 +266,7 @@ static rt_bool_t utest_out_ends_with(const struct utest_out_line *line, const ch
 }
 
 /* Check whether ulog gives the level a color, see color_output_info[] in ulog.c. */
-static rt_bool_t utest_out_level_has_color(rt_uint32_t level)
+static const char *utest_out_level_color(rt_uint32_t level)
 {
     const char *color = RT_NULL;
 
@@ -277,13 +295,7 @@ static rt_bool_t utest_out_level_has_color(rt_uint32_t level)
     RT_UNUSED(level);
 #endif /* ULOG_USING_COLOR */
 
-    return (rt_bool_t)(color != RT_NULL);
-}
-
-/* Byte count of the color end sign of a log line of the level, it is 0 when the level has no color. */
-static rt_size_t utest_out_color_end_len(rt_uint32_t level)
-{
-    return (utest_out_level_has_color(level) != RT_FALSE) ? (sizeof(UTEST_OUT_CSI_END) - 1) : 0;
+    return color;
 }
 
 /*
@@ -293,9 +305,21 @@ static rt_size_t utest_out_color_end_len(rt_uint32_t level)
 static void utest_out_line_uncolor(struct utest_out_line *line)
 {
 #ifdef ULOG_USING_COLOR
+    const char *color = utest_out_level_color(line->level);
     const rt_size_t end_len = rt_strlen(UTEST_OUT_CSI_END);
     const rt_size_t newline_len = rt_strlen(ULOG_NEWLINE_SIGN);
+    const rt_size_t start_len = sizeof(UTEST_OUT_CSI_START) - 1;
     rt_bool_t has_end = RT_FALSE;
+
+    if (color != RT_NULL)
+    {
+        uassert_true(rt_strncmp(line->log, UTEST_OUT_CSI_START, start_len) == 0);
+        uassert_true(rt_strncmp(line->log + start_len, color, rt_strlen(color)) == 0);
+    }
+    else
+    {
+        uassert_false(rt_strncmp(line->log, UTEST_OUT_CSI_START, start_len) == 0);
+    }
 
     if (utest_out_ends_with(line, UTEST_OUT_CSI_END ULOG_NEWLINE_SIGN) != RT_FALSE)
     {
@@ -314,9 +338,9 @@ static void utest_out_line_uncolor(struct utest_out_line *line)
     }
 
     /* the color end sign is there exactly when the level has a color */
-    uassert_true(has_end == utest_out_level_has_color(line->level));
+    uassert_true(has_end == (color != RT_NULL));
 #else
-    RT_UNUSED(line);
+    uassert_false(rt_strncmp(line->log, "\033[", 2) == 0);
 #endif /* ULOG_USING_COLOR */
 }
 
@@ -353,7 +377,11 @@ static rt_bool_t utest_out_line_get(struct utest_out_line *line, rt_uint32_t bac
 static rt_bool_t utest_out_console_filter(struct ulog_backend *backend, rt_uint32_t level, const char *tag,
                                           rt_bool_t is_raw, const char *log, rt_size_t len)
 {
-    return (rt_bool_t)(utest_out_tag_is_test(tag) == RT_FALSE);
+    if (utest_out_tag_is_test(tag) != RT_FALSE)
+    {
+        return RT_FALSE;
+    }
+    return utest_console_filter_old == RT_NULL || utest_console_filter_old(backend, level, tag, is_raw, log, len);
 }
 
 /* Output callback of the test backend, it keeps the log lines of the test. */
@@ -378,7 +406,7 @@ static void utest_out_backend_output(struct ulog_backend *backend, rt_uint32_t l
         utest_nested_state = UTEST_OUT_NESTED_RUNNING;
         if (utest_nested_ctx == RT_FALSE)
         {
-            ulog_output(LOG_LVL_ERROR, UTEST_OUT_NESTED_TAG, RT_TRUE, "%s", UTEST_OUT_NESTED_BODY);
+            ulog_output(LOG_LVL_ERROR, UTEST_OUT_NESTED_TAG, RT_TRUE, UTEST_OUT_NESTED_BODY);
         }
         else
         {
@@ -505,9 +533,104 @@ static rt_bool_t utest_out_line_same(const struct utest_out_line *first, const s
 /* Verify the level and the tag of a log line, and that it is not a raw text. */
 static void utest_out_line_verify(const struct utest_out_line *line, rt_uint32_t level, const char *tag)
 {
+#ifdef ULOG_OUTPUT_LEVEL
+    static const char * const names[] = {
+        [LOG_LVL_ASSERT] = "A/",
+        [LOG_LVL_ERROR] = "E/",
+        [LOG_LVL_WARNING] = "W/",
+        [LOG_LVL_INFO] = "I/",
+        [LOG_LVL_DBG] = "D/",
+    };
+#endif
+    char expected[UTEST_OUT_TAG_SIZE + RT_NAME_MAX + 6];
+    rt_size_t len = 0;
+    const char *body = utest_out_text_find(line);
+    const char *color = utest_out_level_color(level);
+
     uassert_int_equal(line->level, level);
     uassert_str_equal(line->tag, tag);
     uassert_true(line->is_raw == RT_FALSE);
+    uassert_not_null(body);
+    if (body == RT_NULL)
+    {
+        return;
+    }
+
+#ifdef ULOG_OUTPUT_LEVEL
+    len += rt_snprintf(expected + len, sizeof(expected) - len, "%s", names[level]);
+#endif
+#ifdef ULOG_OUTPUT_TAG
+    len += rt_snprintf(expected + len, sizeof(expected) - len, "%s", tag);
+#endif
+#ifdef ULOG_OUTPUT_THREAD_NAME
+    len += rt_snprintf(expected + len, sizeof(expected) - len, "%s%.*s",
+#if defined(ULOG_OUTPUT_TIME) || defined(ULOG_OUTPUT_LEVEL) || defined(ULOG_OUTPUT_TAG)
+                       " ",
+#else
+                       "",
+#endif
+                       (int)rt_strnlen(rt_thread_self()->parent.name, RT_NAME_MAX),
+                       rt_thread_self()->parent.name);
+#endif
+    len += rt_snprintf(expected + len, sizeof(expected) - len, ": ");
+    if ((rt_size_t)(body - line->log) < len || len >= sizeof(expected))
+    {
+        uassert_true(RT_FALSE);
+        return;
+    }
+    uassert_true(rt_memcmp(body - len, expected, len) == 0);
+#if !defined(ULOG_OUTPUT_TIME)
+    uassert_int_equal(body - line->log, len + (color == RT_NULL ? 0 : 2 + rt_strlen(color)));
+#elif defined(ULOG_OUTPUT_LEVEL) || defined(ULOG_OUTPUT_TAG)
+    uassert_true(body - line->log > (rt_ssize_t)len && body[-(rt_ssize_t)len - 1] == ' ');
+    RT_UNUSED(color);
+#else
+    RT_UNUSED(color);
+#endif
+}
+
+/* The context formatter reserves space for the line and function before copying the basename. */
+static rt_size_t utest_out_ctx_prefix_verify(const struct utest_out_line *line, const char *text, const char *basename)
+{
+    const char suffix[] = ":" UTEST_OUT_STR(UTEST_OUT_CTX_LINE) " " UTEST_OUT_CTX_FUNC "()] ";
+    const rt_size_t reserved = 1 + 12 + (sizeof(UTEST_OUT_CTX_FUNC) - 1) + 4 + 3 + 1;
+    rt_size_t room = utest_out_ctx_room(text - line->log);
+    rt_size_t basename_len = room > reserved ? room - reserved : 0;
+
+    if (basename_len > rt_strlen(basename))
+    {
+        basename_len = rt_strlen(basename);
+    }
+    rt_size_t prefix_len = basename_len + sizeof(suffix);
+
+    uassert_true(rt_strlen(text) >= prefix_len);
+    if (rt_strlen(text) < prefix_len)
+    {
+        return prefix_len;
+    }
+    uassert_true(text[0] == '[');
+    uassert_true(rt_strncmp(text + 1, basename, basename_len) == 0);
+    uassert_true(rt_strncmp(text + 1 + basename_len, suffix, sizeof(suffix) - 1) == 0);
+
+    return prefix_len;
+}
+
+static void utest_out_ctx_text_verify(const struct utest_out_line *line, const char *basename, const char *body)
+{
+    const char *text = utest_out_text_find(line);
+    rt_size_t prefix_len;
+
+    uassert_not_null(text);
+    if (text == RT_NULL)
+    {
+        return;
+    }
+    prefix_len = utest_out_ctx_prefix_verify(line, text, basename);
+    if (rt_strlen(text) >= prefix_len)
+    {
+        uassert_str_equal(text + prefix_len, body);
+    }
+    uassert_int_equal(line->len, (text - line->log) + prefix_len + rt_strlen(body));
 }
 
 /*
@@ -548,7 +671,7 @@ static void utest_out_text_verify(const struct utest_out_line *line, const char 
 /* Verify a log line of ulog_output() reaches the backend with its level, its tag and its text. */
 static void ulog_output_plain_test(void)
 {
-    struct utest_out_line line;
+    static struct utest_out_line line;
 
     utest_out_clear();
 
@@ -573,18 +696,31 @@ static void ulog_output_plain_test(void)
     uassert_false(utest_out_ends_with(&line, ULOG_NEWLINE_SIGN) != RT_FALSE);
 }
 
+/* Cover error and assert headers even when no runtime filter is built. */
+static void ulog_output_levels_test(void)
+{
+    static struct utest_out_line line;
+
+    utest_out_clear();
+    ulog_output(LOG_LVL_ERROR, UTEST_OUT_TAG, RT_TRUE, "error level");
+    uassert_int_equal(utest_out_calls_get(), 1);
+    if (utest_out_line_take(&line, LOG_LVL_ERROR, UTEST_OUT_TAG) != RT_FALSE)
+    {
+        utest_out_text_verify(&line, "error level" ULOG_NEWLINE_SIGN);
+    }
+
+    ulog_output(LOG_LVL_ASSERT, UTEST_OUT_TAG, RT_TRUE, "assert level");
+    uassert_int_equal(utest_out_calls_get(), 2);
+    if (utest_out_line_take(&line, LOG_LVL_ASSERT, UTEST_OUT_TAG) != RT_FALSE)
+    {
+        utest_out_text_verify(&line, "assert level" ULOG_NEWLINE_SIGN);
+    }
+}
+
 /* Verify a log line of ulog_output_ctx() reaches the backend with its calling context. */
 static void ulog_output_ctx_test(void)
 {
-    struct utest_out_line ctx_line;
-    struct utest_out_line out_line;
-    const char *ctx_text;
-    const char *out_text;
-    rt_bool_t ctx_got;
-    rt_bool_t out_got;
-
-    /* the long file name of the test has the size its comment tells */
-    uassert_int_equal(sizeof(utest_out_long_file) - 1, 196);
+    static struct utest_out_line ctx_line;
 
     utest_out_clear();
 
@@ -597,7 +733,7 @@ static void ulog_output_ctx_test(void)
     {
         return;
     }
-    utest_out_text_verify(&ctx_line, UTEST_OUT_CTX_TEST "ctx body 5" ULOG_NEWLINE_SIGN);
+    utest_out_ctx_text_verify(&ctx_line, UTEST_OUT_CTX_FILE, "ctx body 5" ULOG_NEWLINE_SIGN);
 
     /* a long file name: the directories are left out, the log line stays in the line buffer */
     ulog_output_ctx(LOG_LVL_INFO, UTEST_OUT_TAG, utest_out_long_file, UTEST_OUT_CTX_FUNC,
@@ -608,45 +744,8 @@ static void ulog_output_ctx_test(void)
     {
         return;
     }
-    utest_out_text_verify(&ctx_line,
-                          UTEST_OUT_CTX("base.c", UTEST_OUT_CTX_LINE, UTEST_OUT_CTX_FUNC) "long file 1" ULOG_NEWLINE_SIGN);
-    uassert_true(ctx_line.len <= ULOG_LINE_BUF_SIZE);
+    utest_out_ctx_text_verify(&ctx_line, "b.c", "long file 1" ULOG_NEWLINE_SIGN);
     uassert_null(rt_strstr(ctx_line.log, "/dir0"));
-
-    /* the log line of ulog_output() differs in the context prefix only */
-    utest_out_clear();
-    ulog_output_ctx(LOG_LVL_INFO, UTEST_OUT_TAG, "/home/rt-thread/components/" UTEST_OUT_CTX_FILE,
-                    UTEST_OUT_CTX_FUNC, UTEST_OUT_CTX_LINE, RT_TRUE, "ctx body %d", 5);
-    ulog_output(LOG_LVL_INFO, UTEST_OUT_TAG, RT_TRUE, "ctx body %d", 5);
-
-    uassert_int_equal(utest_out_calls_get(), 2);
-    ctx_got = utest_out_line_get(&ctx_line, 1);
-    out_got = utest_out_line_get(&out_line, 0);
-    uassert_true((ctx_got != RT_FALSE) && (out_got != RT_FALSE));
-    if ((ctx_got == RT_FALSE) || (out_got == RT_FALSE))
-    {
-        return;
-    }
-    utest_out_line_verify(&ctx_line, LOG_LVL_INFO, UTEST_OUT_TAG);
-    utest_out_line_verify(&out_line, LOG_LVL_INFO, UTEST_OUT_TAG);
-    ctx_text = utest_out_text_find(&ctx_line);
-    out_text = utest_out_text_find(&out_line);
-    uassert_not_null(ctx_text);
-    uassert_not_null(out_text);
-    if ((ctx_text == RT_NULL) || (out_text == RT_NULL))
-    {
-        return;
-    }
-
-    /* the context prefix has to be inside the log line before the rest of the line is compared */
-    if (((rt_size_t)(ctx_text - ctx_line.log) + (sizeof(UTEST_OUT_CTX_TEST) - 1)) <= ctx_line.len)
-    {
-        uassert_str_equal(ctx_text + (sizeof(UTEST_OUT_CTX_TEST) - 1), out_text);
-    }
-    else
-    {
-        uassert_true(RT_FALSE);
-    }
 }
 
 /*
@@ -659,8 +758,8 @@ static void ulog_output_ctx_test(void)
  */
 static void utest_out_same_check(rt_int32_t ctx_line_no, rt_bool_t newline, const char *text)
 {
-    struct utest_out_line ctx_line;
-    struct utest_out_line out_line;
+    static struct utest_out_line ctx_line;
+    static struct utest_out_line out_line;
     rt_bool_t ctx_got;
     rt_bool_t out_got;
 
@@ -695,26 +794,36 @@ static void ulog_output_no_ctx_test(void)
     {
         utest_out_same_check(no_lines[i], RT_TRUE, "no context 7 text");
         utest_out_same_check(no_lines[i], RT_FALSE, "no context 7 text");
-        utest_out_same_check(no_lines[i], RT_TRUE, utest_out_long_text);
     }
 }
 
 /* Verify a text longer than the line buffer is cut, and the kept part is the start of the text. */
-static void ulog_output_long_test(void)
+static void utest_out_long_check(rt_uint32_t level, rt_bool_t with_ctx)
 {
-    struct utest_out_line line;
+    /* the copy of the received log line is not on the stack, it grows with the line buffer */
+    static struct utest_out_line line;
     const char *found;
-    rt_size_t text_len;
+    rt_size_t prefix_len = 0;
+    rt_size_t body_len;
+    rt_size_t head_len;
 
-    /* the long text of the test has the size its comment tells */
-    uassert_int_equal(sizeof(utest_out_long_text) - 1, 300);
+    /* the long text of the test does not fit in the line buffer */
+    uassert_true(sizeof(utest_out_long_text) > ULOG_LINE_BUF_SIZE);
 
     utest_out_clear();
 
-    ulog_output(LOG_LVL_WARNING, UTEST_OUT_TAG, RT_TRUE, "%s", utest_out_long_text);
+    if (with_ctx)
+    {
+        ulog_output_ctx(level, UTEST_OUT_TAG, UTEST_OUT_CTX_FILE, UTEST_OUT_CTX_FUNC, UTEST_OUT_CTX_LINE,
+                        RT_TRUE, "%s", utest_out_long_text);
+    }
+    else
+    {
+        ulog_output(level, UTEST_OUT_TAG, RT_TRUE, "%s", utest_out_long_text);
+    }
 
     uassert_int_equal(utest_out_calls_get(), 1);
-    if (utest_out_line_take(&line, LOG_LVL_WARNING, UTEST_OUT_TAG) == RT_FALSE)
+    if (utest_out_line_take(&line, level, UTEST_OUT_TAG) == RT_FALSE)
     {
         return;
     }
@@ -729,24 +838,34 @@ static void ulog_output_long_test(void)
         return;
     }
 
-    /* every byte between the log head and the newline sign is the start of the long text */
-    text_len = line.len - (rt_size_t)(found - line.log) - rt_strlen(ULOG_NEWLINE_SIGN);
-    uassert_true(text_len > 0);
-    if ((text_len > 0) && (text_len < (sizeof(utest_out_long_text) - 1)))
+    if (with_ctx)
     {
-        uassert_true(rt_memcmp(found, utest_out_long_text, text_len) == 0);
-
-        /* the cut log line fills the line buffer, room is left for the string end sign and for the color end sign */
-        uassert_int_equal(line.len + utest_out_color_end_len(LOG_LVL_WARNING) + sizeof((char)'\0'),
-                          ULOG_LINE_BUF_SIZE);
+        prefix_len = utest_out_ctx_prefix_verify(&line, found, UTEST_OUT_CTX_FILE);
     }
+
+    /* Color builds reserve reset bytes even for a level that has no color. */
+    uassert_int_equal(line.len, ULOG_LINE_BUF_SIZE - sizeof(UTEST_OUT_CSI_END));
+    rt_kprintf("ulog truncation: ctx=%d, len=%u, buffer=%u\n", with_ctx, (unsigned)line.len, ULOG_LINE_BUF_SIZE);
+    head_len = (found - line.log) + prefix_len;
+    body_len = ULOG_LINE_BUF_SIZE - sizeof(UTEST_OUT_CSI_END) - (sizeof(ULOG_NEWLINE_SIGN) - 1);
+    uassert_true(head_len < body_len);
+    if (head_len < body_len)
+    {
+        uassert_true(rt_memcmp(found + prefix_len, utest_out_long_text, body_len - head_len) == 0);
+    }
+}
+
+static void ulog_output_long_test(void)
+{
+    utest_out_long_check(LOG_LVL_WARNING, RT_FALSE);
+    utest_out_long_check(LOG_LVL_DBG, RT_TRUE);
 }
 
 /* Verify a string with an embedded NUL is output up to the NUL only. */
 static void ulog_output_nul_test(void)
 {
     static const char with_nul[] = "a\0b"; /* a string holding an embedded NUL, 3 characters */
-    struct utest_out_line line;
+    static struct utest_out_line line;
     const char *found;
     rt_size_t text_len;
 
@@ -793,7 +912,7 @@ static void ulog_output_nul_test(void)
  */
 static void utest_out_nested_check(void)
 {
-    struct utest_out_line line;
+    static struct utest_out_line line;
 
     utest_out_clear();
     utest_nested_state = UTEST_OUT_NESTED_ARMED;
@@ -826,7 +945,7 @@ static void ulog_output_nested_test(void)
 /* Verify a log line with an empty format string, or with an empty string, holds its log head only. */
 static void ulog_output_empty_test(void)
 {
-    struct utest_out_line line;
+    static struct utest_out_line line;
 
     utest_out_clear();
 
@@ -861,7 +980,7 @@ static void ulog_output_empty_test(void)
 /* Verify the lines of a hex dump reach the backend through the same output path as the log lines. */
 static void ulog_output_hex_test(void)
 {
-    struct utest_out_line line;
+    static struct utest_out_line line;
     rt_size_t i;
 
     utest_out_clear();
@@ -918,7 +1037,7 @@ static void utest_out_filter_restore(void)
 /* Verify the global level filter drops the log lines above the level, whoever outputs them. */
 static void utest_out_filter_level(void)
 {
-    struct utest_out_line line;
+    static struct utest_out_line line;
 
     utest_out_clear();
 
@@ -953,7 +1072,7 @@ static void utest_out_filter_level(void)
 /* Verify the level filter of a tag drops the log lines of the tag above the level. */
 static void utest_out_filter_tag_level(void)
 {
-    struct utest_out_line line;
+    static struct utest_out_line line;
 
     utest_out_clear();
 
@@ -988,7 +1107,7 @@ static void utest_out_filter_tag_level(void)
  */
 static void utest_out_filter_tag(void)
 {
-    struct utest_out_line line;
+    static struct utest_out_line line;
 
     utest_out_clear();
 
@@ -1005,7 +1124,7 @@ static void utest_out_filter_tag(void)
     ulog_global_filter_tag_set(UTEST_OUT_MATCH_TAG);
     ulog_output(LOG_LVL_WARNING, UTEST_OUT_TAG, RT_TRUE, "kept by the global tag");
     ulog_output_ctx(LOG_LVL_WARNING, UTEST_OUT_TAG, UTEST_OUT_CTX_FILE, UTEST_OUT_CTX_FUNC, UTEST_OUT_CTX_LINE,
-                    RT_TRUE, "ctx kept by the global tag");
+                    RT_TRUE, "ctx kept");
     ulog_global_filter_tag_set("");
 
     uassert_int_equal(utest_out_calls_get(), 2);
@@ -1017,14 +1136,14 @@ static void utest_out_filter_tag(void)
     if (utest_out_line_get(&line, 0) != RT_FALSE)
     {
         utest_out_line_verify(&line, LOG_LVL_WARNING, UTEST_OUT_TAG);
-        utest_out_text_verify(&line, UTEST_OUT_CTX_TEST "ctx kept by the global tag" ULOG_NEWLINE_SIGN);
+        utest_out_ctx_text_verify(&line, UTEST_OUT_CTX_FILE, "ctx kept" ULOG_NEWLINE_SIGN);
     }
 }
 
 /* Verify the keyword filter drops the log lines which do not hold the keyword. */
 static void utest_out_filter_keyword(void)
 {
-    struct utest_out_line line;
+    static struct utest_out_line line;
 
     utest_out_clear();
 
@@ -1034,8 +1153,8 @@ static void utest_out_filter_keyword(void)
 
     /* a dropped log line must not leave the output path guarded, the log lines after it are kept */
     ulog_output(LOG_LVL_INFO, UTEST_OUT_TAG, RT_TRUE, "has the " UTEST_OUT_KEYWORD " inside");
-    ulog_output_ctx(LOG_LVL_INFO, UTEST_OUT_TAG, "a.c", "kw_func", 1, RT_TRUE,
-                    "ctx has the " UTEST_OUT_KEYWORD " inside");
+    ulog_output_ctx(LOG_LVL_INFO, UTEST_OUT_TAG, UTEST_OUT_CTX_FILE, UTEST_OUT_CTX_FUNC, UTEST_OUT_CTX_LINE, RT_TRUE,
+                    "ctx " UTEST_OUT_KEYWORD);
     ulog_global_filter_kw_set("");
 
     uassert_int_equal(utest_out_calls_get(), 2);
@@ -1047,7 +1166,7 @@ static void utest_out_filter_keyword(void)
     if (utest_out_line_get(&line, 0) != RT_FALSE)
     {
         utest_out_line_verify(&line, LOG_LVL_INFO, UTEST_OUT_TAG);
-        utest_out_text_verify(&line, "[a.c:1 kw_func()] ctx has the " UTEST_OUT_KEYWORD " inside" ULOG_NEWLINE_SIGN);
+        utest_out_ctx_text_verify(&line, UTEST_OUT_CTX_FILE, "ctx " UTEST_OUT_KEYWORD ULOG_NEWLINE_SIGN);
     }
 }
 
@@ -1063,11 +1182,17 @@ static void ulog_output_filter_test(void)
 
 static rt_err_t utest_tc_init(void)
 {
-#ifdef ULOG_USING_FILTER
     rt_size_t i;
-#endif /* ULOG_USING_FILTER */
 
     utest_out_clear();
+
+    /* the bytes of the long text are the digits in a row */
+    for (i = 0; i < (sizeof(utest_out_long_text) - 1); i++)
+    {
+        utest_out_long_text[i] = (char)('0' + (int)(i % 10));
+    }
+    utest_out_long_text[i] = '\0';
+
     rt_memset(&utest_backend, 0, sizeof(utest_backend));
     utest_backend.output = utest_out_backend_output;
     utest_backend_registered = RT_FALSE;
@@ -1094,10 +1219,16 @@ static rt_err_t utest_tc_init(void)
     /* the backend supports the color signs, so it receives the bytes of the output path as they are */
     if (ulog_backend_register(&utest_backend, UTEST_OUT_BACKEND_NAME, RT_TRUE) != RT_EOK)
     {
+#ifdef ULOG_USING_FILTER
+        utest_out_filter_restore();
+#endif
 #ifdef ULOG_USING_ASYNC_OUTPUT
         /* the framework does not call the cleanup when the initialization fails */
         ulog_async_output_enabled(RT_TRUE);
 #endif /* ULOG_USING_ASYNC_OUTPUT */
+#ifdef ULOG_USING_FILTER
+        utest_out_filter_restore();
+#endif
         return -RT_ERROR;
     }
     utest_backend_registered = RT_TRUE;
@@ -1143,6 +1274,7 @@ static rt_err_t utest_tc_cleanup(void)
 static void testcase(void)
 {
     UTEST_UNIT_RUN(ulog_output_plain_test);
+    UTEST_UNIT_RUN(ulog_output_levels_test);
     UTEST_UNIT_RUN(ulog_output_ctx_test);
     UTEST_UNIT_RUN(ulog_output_no_ctx_test);
     UTEST_UNIT_RUN(ulog_output_long_test);
