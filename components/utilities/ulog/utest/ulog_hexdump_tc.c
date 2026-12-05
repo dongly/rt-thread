@@ -68,9 +68,26 @@ static const char * const utest_hex_rows[] = {
     "49 4A 00 4C                IJ.L",
 };
 static const rt_uint8_t utest_hex_content[] = {
-    0x00, 0x01, 0x1f, ' ', 'A', '~', 0x7f, 0xff,
-    'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h',
-    'I', 'J', 0x00, 'L',
+    0x00,
+    0x01,
+    0x1f,
+    ' ',
+    'A',
+    '~',
+    0x7f,
+    0xff,
+    'a',
+    'b',
+    'c',
+    'd',
+    'e',
+    'f',
+    'g',
+    'h',
+    'I',
+    'J',
+    0x00,
+    'L',
 };
 
 /* statistics collected by the output callback of the test backend */
