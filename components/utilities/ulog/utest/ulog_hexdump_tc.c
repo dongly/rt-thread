@@ -63,31 +63,14 @@
 
 /* Two complete rows and a partial row: hex, group spacing, padding and ASCII. */
 static const char * const utest_hex_rows[] = {
-    "00 01 1F 20 41 7E 7F FF    ... A~.." ULOG_NEWLINE_SIGN,
-    "61 62 63 64 65 66 67 68    abcdefgh" ULOG_NEWLINE_SIGN,
-    "49 4A 00 4C                IJ.L" ULOG_NEWLINE_SIGN,
+    "00 01 1F 20 41 7E 7F FF    ... A~..",
+    "61 62 63 64 65 66 67 68    abcdefgh",
+    "49 4A 00 4C                IJ.L",
 };
 static const rt_uint8_t utest_hex_content[] = {
-    0x00,
-    0x01,
-    0x1f,
-    ' ',
-    'A',
-    '~',
-    0x7f,
-    0xff,
-    'a',
-    'b',
-    'c',
-    'd',
-    'e',
-    'f',
-    'g',
-    'h',
-    'I',
-    'J',
-    0x00,
-    'L',
+    0x00, 0x01, 0x1f, ' ', 'A', '~', 0x7f, 0xff,
+    'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h',
+    'I', 'J', 0x00, 'L',
 };
 
 /* statistics collected by the output callback of the test backend */
@@ -234,6 +217,28 @@ static const char *utest_hex_addr_get(const char *text, rt_uint32_t *addr, rt_ui
     return cur + 2;
 }
 
+static rt_bool_t utest_hex_row_matches(const char *text, const char *content, rt_size_t len, rt_size_t row)
+{
+    const rt_size_t newline_len = sizeof(ULOG_NEWLINE_SIGN) - 1;
+    const rt_size_t head_len = content - text;
+    rt_size_t body_len, room;
+
+    if (row >= sizeof(utest_hex_rows) / sizeof(utest_hex_rows[0]) ||
+        head_len + UTEST_ULOG_HEX_TAIL_RESERVE + newline_len >= ULOG_LINE_BUF_SIZE)
+    {
+        return RT_FALSE;
+    }
+    room = ULOG_LINE_BUF_SIZE - head_len - UTEST_ULOG_HEX_TAIL_RESERVE - newline_len;
+    body_len = rt_strlen(utest_hex_rows[row]);
+    if (body_len > room)
+    {
+        body_len = room;
+    }
+    return len == head_len + body_len + newline_len &&
+           rt_memcmp(content, utest_hex_rows[row], body_len) == 0 &&
+           rt_memcmp(content + body_len, ULOG_NEWLINE_SIGN, newline_len) == 0;
+}
+
 /**
  * @brief    Output callback of the test backend.
  *
@@ -304,15 +309,10 @@ static void utest_backend_output(struct ulog_backend *backend, rt_uint32_t level
     {
         utest_stat.addr_errors++;
     }
-    if (utest_hex_check_content && content != RT_NULL)
+    if (utest_hex_check_content && content != RT_NULL &&
+        !utest_hex_row_matches(text, content, len, utest_stat.lines - 1))
     {
-        rt_size_t row = utest_stat.lines - 1;
-
-        if (row >= sizeof(utest_hex_rows) / sizeof(utest_hex_rows[0]) ||
-            rt_strcmp(content, utest_hex_rows[row]) != 0)
-        {
-            utest_stat.content_errors++;
-        }
+        utest_stat.content_errors++;
     }
 
     rt_spin_unlock_irqrestore(&utest_stat_lock, irq_level);

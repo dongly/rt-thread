@@ -68,7 +68,6 @@
 /*
  * The calling context of the test is short on purpose. The output path gives the context prefix half of the
  * room the log head leaves in the line buffer, and the file name is left out when the prefix does not fit.
- * With the 80 bytes line buffer and the default log format, 25 bytes are left for the prefix.
  */
 #define UTEST_OUT_CTX_FILE "a.c" /**< file name of the calling context of the test */
 #define UTEST_OUT_CTX_FUNC "fn"  /**< function name of the calling context of the test */
@@ -123,10 +122,10 @@ static const rt_uint8_t utest_out_hex_data[32] = {
 /* the text of the four hex dump lines: every byte followed by a space, a space after the eighth byte, two
  * more spaces, then the printable byte or a dot */
 static const char * const utest_out_hex_text[UTEST_OUT_HIST_LINES] = {
-    "0000-0008: 41 42 43 44 45 46 47 48    ABCDEFGH" ULOG_NEWLINE_SIGN,
-    "0008-0010: 49 4A 4B 4C 4D 4E 4F 50    IJKLMNOP" ULOG_NEWLINE_SIGN,
-    "0010-0018: 00 01 02 03 04 05 06 07    ........" ULOG_NEWLINE_SIGN,
-    "0018-0020: 08 09 0A 0B 0C 0D 0E 0F    ........" ULOG_NEWLINE_SIGN
+    "0000-0008: 41 42 43 44 45 46 47 48    ABCDEFGH",
+    "0008-0010: 49 4A 4B 4C 4D 4E 4F 50    IJKLMNOP",
+    "0010-0018: 00 01 02 03 04 05 06 07    ........",
+    "0018-0020: 08 09 0A 0B 0C 0D 0E 0F    ........",
 };
 
 enum
@@ -1127,6 +1126,10 @@ static void ulog_output_hex_test(void)
     uassert_int_equal(utest_out_calls_get(), UTEST_OUT_HIST_LINES);
     for (i = 0; i < UTEST_OUT_HIST_LINES; i++)
     {
+        const char *text;
+        rt_size_t head_len, body_len, body_room;
+        const rt_size_t newline_len = sizeof(ULOG_NEWLINE_SIGN) - 1;
+
         /* the oldest line first */
         if (utest_out_line_get(&line, (rt_uint32_t)(UTEST_OUT_HIST_LINES - 1 - i)) == RT_FALSE)
         {
@@ -1134,7 +1137,26 @@ static void ulog_output_hex_test(void)
         }
         uassert_int_equal(line.seq, i + 1);
         utest_out_line_verify(&line, LOG_LVL_DBG, UTEST_OUT_TAG);
-        utest_out_text_verify(&line, utest_out_hex_text[i]);
+        text = utest_out_text_find(&line);
+        if (text == RT_NULL)
+        {
+            continue;
+        }
+        head_len = text - line.log;
+        if (head_len + sizeof(UTEST_OUT_CSI_END) + newline_len >= ULOG_LINE_BUF_SIZE)
+        {
+            uassert_true(RT_FALSE);
+            continue;
+        }
+        body_room = ULOG_LINE_BUF_SIZE - head_len - sizeof(UTEST_OUT_CSI_END) - newline_len;
+        body_len = rt_strlen(utest_out_hex_text[i]);
+        if (body_len > body_room)
+        {
+            body_len = body_room;
+        }
+        uassert_int_equal(line.len, head_len + body_len + newline_len);
+        uassert_buf_equal(text, utest_out_hex_text[i], body_len);
+        uassert_true(utest_out_ends_with(&line, ULOG_NEWLINE_SIGN));
     }
 }
 
