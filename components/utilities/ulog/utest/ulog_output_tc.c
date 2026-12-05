@@ -52,6 +52,8 @@
 #define UTEST_OUT_TAG          "ulog_out"        /**< tag of the log lines of the test */
 #define UTEST_OUT_NESTED_TAG   "ulog_nst"        /**< tag of the nested log line */
 #define UTEST_OUT_FILTER_TAG   "ulog_ftr"        /**< tag whose level filter is set by the filter test */
+#define UTEST_OUT_NO_MATCH_TAG "no_such_tag"     /**< global filter tag which is not part of any tag of the test */
+#define UTEST_OUT_MATCH_TAG    "log_ou"          /**< global filter tag which is part of the tag of the test */
 #define UTEST_OUT_KEYWORD      "kwmark"          /**< keyword of the keyword filter */
 #define UTEST_OUT_NESTED_BODY  "nested line END" /**< text of the nested log line */
 
@@ -980,6 +982,45 @@ static void utest_out_filter_tag_level(void)
     }
 }
 
+/*
+ * Verify the global tag filter drops the log lines of the other tags.
+ * ulog_output() and ulog_output_ctx() check the filter tag on their own, so both output paths are verified.
+ */
+static void utest_out_filter_tag(void)
+{
+    struct utest_out_line line;
+
+    utest_out_clear();
+
+    /* the filter tag is not part of the tag of the log lines */
+    ulog_global_filter_tag_set(UTEST_OUT_NO_MATCH_TAG);
+    ulog_output(LOG_LVL_WARNING, UTEST_OUT_TAG, RT_TRUE, "dropped by the global tag");
+    ulog_output_ctx(LOG_LVL_WARNING, UTEST_OUT_TAG, UTEST_OUT_CTX_FILE, UTEST_OUT_CTX_FUNC, UTEST_OUT_CTX_LINE,
+                    RT_TRUE, "ctx dropped by the global tag");
+    ulog_hexdump(UTEST_OUT_TAG, 8, utest_out_hex_data, 8);
+    ulog_global_filter_tag_set("");
+    uassert_int_equal(utest_out_calls_get(), 0);
+
+    /* a filter tag which is part of the tag keeps the log lines of both output paths */
+    ulog_global_filter_tag_set(UTEST_OUT_MATCH_TAG);
+    ulog_output(LOG_LVL_WARNING, UTEST_OUT_TAG, RT_TRUE, "kept by the global tag");
+    ulog_output_ctx(LOG_LVL_WARNING, UTEST_OUT_TAG, UTEST_OUT_CTX_FILE, UTEST_OUT_CTX_FUNC, UTEST_OUT_CTX_LINE,
+                    RT_TRUE, "ctx kept by the global tag");
+    ulog_global_filter_tag_set("");
+
+    uassert_int_equal(utest_out_calls_get(), 2);
+    if (utest_out_line_get(&line, 1) != RT_FALSE)
+    {
+        utest_out_line_verify(&line, LOG_LVL_WARNING, UTEST_OUT_TAG);
+        utest_out_text_verify(&line, "kept by the global tag" ULOG_NEWLINE_SIGN);
+    }
+    if (utest_out_line_get(&line, 0) != RT_FALSE)
+    {
+        utest_out_line_verify(&line, LOG_LVL_WARNING, UTEST_OUT_TAG);
+        utest_out_text_verify(&line, UTEST_OUT_CTX_TEST "ctx kept by the global tag" ULOG_NEWLINE_SIGN);
+    }
+}
+
 /* Verify the keyword filter drops the log lines which do not hold the keyword. */
 static void utest_out_filter_keyword(void)
 {
@@ -1015,6 +1056,7 @@ static void ulog_output_filter_test(void)
 {
     utest_out_filter_level();
     utest_out_filter_tag_level();
+    utest_out_filter_tag();
     utest_out_filter_keyword();
 }
 #endif /* ULOG_USING_FILTER */
